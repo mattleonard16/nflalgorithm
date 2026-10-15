@@ -58,7 +58,7 @@ def _init_odds_table(conn: sqlite3.Connection) -> None:
     )
 
 
-def _insert_odds(conn, *, season, week, player_id, market, sportsbook, line, price, as_of, event_id="evt1"):
+def _insert_odds(conn, *, season, week, player_id, market, sportsbook, line, price, as_of, event_id="2024_01_HOU_KC"):
     conn.execute(
         "INSERT INTO weekly_odds (event_id, season, week, player_id, market, sportsbook, line, price, as_of) "
         "VALUES (?,?,?,?,?,?,?,?,?)",
@@ -192,7 +192,7 @@ def test_load_closing_lines_ignores_post_kickoff_snapshot(tmp_path: Path) -> Non
     with sqlite3.connect(db_path) as conn:
         _init_odds_table(conn)
         _init_games_table(conn)
-        conn.execute("INSERT INTO games VALUES ('evt1', 2026, '2026-09-13T17:00:00Z')")
+        conn.execute("INSERT INTO games VALUES ('2024_01_HOU_KC', 2026, '2026-09-13T17:00:00Z')")
         _insert_odds(
             conn, season=2026, week=1, player_id="P", market="passing_yards",
             sportsbook="Book", line=250.5, price=-110, as_of="2026-09-12T20:00:00Z",
@@ -235,3 +235,32 @@ def test_load_opening_lines_orders_by_parsed_timestamp(tmp_path: Path) -> None:
 
     assert len(result) == 1
     assert result.iloc[0]["open_line"] == 250.5
+
+
+def test_synthetic_and_unjoinable_snapshots_are_screened_out(tmp_path: Path) -> None:
+    """SimBook lines are derived from the realized outcome; grading against
+    them is circular. An unjoinable event_id cannot be tied to a game."""
+    db_path = tmp_path / "screened.db"
+    with sqlite3.connect(db_path) as conn:
+        _init_odds_table(conn)
+        _insert_odds(
+            conn, season=2024, week=1, player_id="HOU_cj_stroud", market="passing_yards",
+            sportsbook="SimBook", line=250.5, price=-110, as_of="2024-09-01T10:00:00Z",
+        )
+        _insert_odds(
+            conn, season=2024, week=1, player_id="HOU_cj_stroud", market="passing_yards",
+            sportsbook="Book", line=255.5, price=-110, as_of="2024-09-01T10:00:00Z",
+            event_id="2024_W01_HOU_cj_stroud",
+        )
+        _insert_odds(
+            conn, season=2024, week=1, player_id="HOU_cj_stroud", market="passing_yards",
+            sportsbook="RealBook", line=248.5, price=-110, as_of="2024-09-01T10:00:00Z",
+        )
+        conn.commit()
+
+    with use_database(db_path):
+        closing = load_closing_lines([2024])
+        opening = load_opening_lines([2024])
+
+    assert closing["sportsbook"].tolist() == ["RealBook"]
+    assert opening["sportsbook"].tolist() == ["RealBook"]

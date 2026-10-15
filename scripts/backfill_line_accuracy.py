@@ -22,6 +22,7 @@ from utils.clv import resolve_closing_lines
 from utils.db import read_dataframe, write_dataframe
 from utils.live_odds import kickoffs_from_games
 from utils.nfl_markets import DATABASE_STAT_COLUMNS, melt_actuals
+from utils.odds_quality import describe_excluded, filter_gradeable_odds
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -60,7 +61,13 @@ def _load_odds_snapshots(seasons: List[int]) -> pd.DataFrame:
     FROM weekly_odds
     WHERE season IN ({placeholders})
     """
-    return read_dataframe(query, params=tuple(seasons))
+    odds = read_dataframe(query, params=tuple(seasons))
+    # SimBook lines come from the realized outcome, so a hit rate against them is
+    # circular, and an unjoinable event_id cannot be tied to a game.
+    gradeable = filter_gradeable_odds(odds)
+    if len(gradeable) < len(odds):
+        logger.info("Screened odds snapshots: %s", describe_excluded(odds))
+    return gradeable
 
 
 def _load_kickoffs(seasons: List[int]) -> pd.DataFrame:
