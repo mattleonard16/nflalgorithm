@@ -15,7 +15,6 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
-from config import config
 from utils.best_line import best_line_per_bet
 from utils.clv import STATUS_OK, compute_clv, resolve_closing_lines
 from utils.db import execute, executemany, get_backend, get_connection, read_dataframe
@@ -78,7 +77,7 @@ def grade_bets(season: int, week: int, include_unfinished: bool = False) -> List
         SELECT
             season, week, player_id, event_id, team, team_odds,
             market, sportsbook, line, price, side, mu, sigma, p_win,
-            edge_percentage, expected_roi, kelly_fraction, stake,
+            implied_prob, implied_prob_under, edge_percentage, expected_roi, kelly_fraction, stake,
             generated_at
         FROM materialized_value_view
         WHERE season = ? AND week = ?
@@ -241,6 +240,11 @@ def grade_bets(season: int, week: int, include_unfinished: bool = False) -> List
             # Carried for CLV only — not persisted to bet_outcomes.
             "mu": pred.get("mu"),
             "sigma": pred.get("sigma"),
+            # The de-vigged pair the bet was priced on. The view stores no under
+            # price, so without these utils.clv finds no entry market probability
+            # and every bet falls back to the model curve.
+            "implied_prob": pred.get("implied_prob"),
+            "implied_prob_under": pred.get("implied_prob_under"),
         }
 
         outcomes.append(outcome)
