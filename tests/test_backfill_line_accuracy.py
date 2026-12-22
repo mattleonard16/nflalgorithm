@@ -2,8 +2,10 @@
 
 load_opening_lines picks the chronologically first snapshot and
 load_closing_lines the last one at or before kickoff, per
-(season, week, player_id, market, sportsbook) key. as_of is parsed, not
-compared as text.
+(season, week, player_id, market, sportsbook) key. as_of is parsed as a UTC
+timestamp, not compared as text, so mixed offsets order chronologically. Both
+screen out snapshots utils.odds_quality says cannot be graded (SimBook,
+unjoinable keys), so every fixture uses a canonical game key as event_id.
 """
 
 import os
@@ -190,60 +192,6 @@ def test_load_closing_lines_empty_table_returns_empty_frame(tmp_path: Path) -> N
     assert result.empty
 
 
-def _init_games_table(conn: sqlite3.Connection) -> None:
-    conn.execute("CREATE TABLE IF NOT EXISTS games (game_id TEXT, season INTEGER, kickoff_utc TEXT)")
-
-
-def test_load_closing_lines_ignores_post_kickoff_snapshot(tmp_path: Path) -> None:
-    db_path = tmp_path / "kickoff.db"
-    with sqlite3.connect(db_path) as conn:
-        _init_odds_table(conn)
-        _init_games_table(conn)
-        conn.execute("INSERT INTO games VALUES ('2024_01_HOU_KC', 2026, '2026-09-13T17:00:00Z')")
-        _insert_odds(
-            conn, season=2026, week=1, player_id="P", market="passing_yards",
-            sportsbook="Book", line=250.5, price=-110, as_of="2026-09-12T20:00:00Z",
-        )
-        _insert_odds(
-            conn, season=2026, week=1, player_id="P", market="passing_yards",
-            sportsbook="Book", line=262.5, price=-110, as_of="2026-09-13T05:06:00Z",
-        )
-        _insert_odds(
-            conn, season=2026, week=1, player_id="P", market="passing_yards",
-            sportsbook="Book", line=199.5, price=-110, as_of="2026-09-13T18:30:00Z",
-        )
-        conn.commit()
-
-    with use_database(db_path):
-        result = load_closing_lines([2026])
-
-    assert len(result) == 1
-    assert result.iloc[0]["line"] == 262.5
-    assert result.iloc[0]["as_of"] == "2026-09-13T05:06:00Z"
-
-
-def test_load_opening_lines_orders_by_parsed_timestamp(tmp_path: Path) -> None:
-    """09:00-05:00 is 14:00Z, later than 10:00Z though it sorts earlier as text."""
-    db_path = tmp_path / "offsets.db"
-    with sqlite3.connect(db_path) as conn:
-        _init_odds_table(conn)
-        _insert_odds(
-            conn, season=2024, week=1, player_id="P", market="passing_yards",
-            sportsbook="Book", line=250.5, price=-110, as_of="2024-09-01T10:00:00Z",
-        )
-        _insert_odds(
-            conn, season=2024, week=1, player_id="P", market="passing_yards",
-            sportsbook="Book", line=255.5, price=-110, as_of="2024-09-01T09:00:00-05:00",
-        )
-        conn.commit()
-
-    with use_database(db_path):
-        result = load_opening_lines([2024])
-
-    assert len(result) == 1
-    assert result.iloc[0]["open_line"] == 250.5
-
-
 def test_synthetic_and_unjoinable_snapshots_are_screened_out(tmp_path: Path) -> None:
     """SimBook lines are derived from the realized outcome; grading against
     them is circular. An unjoinable event_id cannot be tied to a game."""
@@ -271,6 +219,87 @@ def test_synthetic_and_unjoinable_snapshots_are_screened_out(tmp_path: Path) -> 
 
     assert closing["sportsbook"].tolist() == ["RealBook"]
     assert opening["sportsbook"].tolist() == ["RealBook"]
+
+
+def _init_games_table(conn: sqlite3.Connection) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS games (game_id TEXT, season INTEGER, kickoff_utc TEXT)")
+
+
+def test_load_closing_lines_ignores_post_kickoff_snapshot(tmp_path: Path) -> None:
+    db_path = tmp_path / "kickoff.db"
+    event_id = "2026_01_HOU_KC"
+    with sqlite3.connect(db_path) as conn:
+        _init_odds_table(conn)
+        _init_games_table(conn)
+        conn.execute("INSERT INTO games VALUES (?, 2026, '2026-09-13T17:00:00Z')", (event_id,))
+        _insert_odds(
+            conn, season=2026, week=1, player_id="P", market="passing_yards",
+            sportsbook="Book", line=250.5, price=-110, as_of="2026-09-12T20:00:00Z",
+            event_id=event_id,
+        )
+        _insert_odds(
+            conn, season=2026, week=1, player_id="P", market="passing_yards",
+            sportsbook="Book", line=262.5, price=-110, as_of="2026-09-13T05:06:00Z",
+            event_id=event_id,
+        )
+        _insert_odds(
+            conn, season=2026, week=1, player_id="P", market="passing_yards",
+            sportsbook="Book", line=199.5, price=-110, as_of="2026-09-13T18:30:00Z",
+            event_id=event_id,
+        )
+        conn.commit()
+
+    with use_database(db_path):
+        result = load_closing_lines([2026])
+
+    assert len(result) == 1
+    assert result.iloc[0]["line"] == 262.5
+    assert result.iloc[0]["as_of"] == "2026-09-13T05:06:00Z"
+
+
+def test_open_and_close_order_by_time_not_string(tmp_path: Path) -> None:
+    """12:00-05:00 is 17:00Z: later in real time, though lexically smaller."""
+    db_path = tmp_path / "offsets.db"
+    with sqlite3.connect(db_path) as conn:
+        _init_odds_table(conn)
+        _insert_odds(
+            conn, season=2024, week=1, player_id="HOU_cj_stroud", market="passing_yards",
+            sportsbook="Book", line=260.5, price=-110, as_of="2024-09-01T12:00:00-05:00",
+        )
+        _insert_odds(
+            conn, season=2024, week=1, player_id="HOU_cj_stroud", market="passing_yards",
+            sportsbook="Book", line=250.5, price=-110, as_of="2024-09-01T16:00:00+00:00",
+        )
+        conn.commit()
+
+    with use_database(db_path):
+        closing = load_closing_lines([2024])
+        opening = load_opening_lines([2024])
+
+    assert closing.iloc[0]["line"] == 260.5
+    assert opening.iloc[0]["open_line"] == 250.5
+
+
+def test_load_opening_lines_orders_by_parsed_timestamp(tmp_path: Path) -> None:
+    """09:00-05:00 is 14:00Z, later than 10:00Z though it sorts earlier as text."""
+    db_path = tmp_path / "offsets_open.db"
+    with sqlite3.connect(db_path) as conn:
+        _init_odds_table(conn)
+        _insert_odds(
+            conn, season=2024, week=1, player_id="P", market="passing_yards",
+            sportsbook="Book", line=250.5, price=-110, as_of="2024-09-01T10:00:00Z",
+        )
+        _insert_odds(
+            conn, season=2024, week=1, player_id="P", market="passing_yards",
+            sportsbook="Book", line=255.5, price=-110, as_of="2024-09-01T09:00:00-05:00",
+        )
+        conn.commit()
+
+    with use_database(db_path):
+        result = load_opening_lines([2024])
+
+    assert len(result) == 1
+    assert result.iloc[0]["open_line"] == 250.5
 
 
 def test_persisting_one_season_keeps_the_others(tmp_path: Path) -> None:

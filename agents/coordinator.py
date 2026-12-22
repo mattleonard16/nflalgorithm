@@ -26,6 +26,36 @@ logger = logging.getLogger(__name__)
 # Minimum number of agents that must agree for consensus approval
 CONSENSUS_THRESHOLD = 3
 
+_DECISION_KEY = ("season", "week", "player_id", "market")
+_DECISION_COLUMNS = _DECISION_KEY + (
+    "decision",
+    "merged_confidence",
+    "votes",
+    "rationale",
+    "coordinator_override",
+    "agent_reports",
+    "decided_at",
+)
+
+
+def _decision_upsert_sql() -> str:
+    """Upsert on the agent_decisions primary key in the active dialect.
+
+    ``INSERT OR REPLACE`` is SQLite-only; on MySQL it is a syntax error, which
+    left production ``agent_decisions`` empty. Same key, same semantics.
+    """
+    columns = ", ".join(_DECISION_COLUMNS)
+    placeholders = ", ".join("?" for _ in _DECISION_COLUMNS)
+    update_columns = [c for c in _DECISION_COLUMNS if c not in _DECISION_KEY]
+    if get_backend() == "mysql":
+        updates = ", ".join(f"{c} = VALUES({c})" for c in update_columns)
+        conflict = f"ON DUPLICATE KEY UPDATE {updates}"
+    else:
+        updates = ", ".join(f"{c} = excluded.{c}" for c in update_columns)
+        conflict = f"ON CONFLICT({', '.join(_DECISION_KEY)}) DO UPDATE SET {updates}"
+    return f"INSERT INTO agent_decisions ({columns}) VALUES ({placeholders}) {conflict}"
+
+
 # Lower is more cautious. An agent that rejects one report on a prop and
 # approves another has not approved the prop.
 _CAUTION = {"REJECT": 0, "NEUTRAL": 1, "APPROVE": 2}
@@ -132,6 +162,9 @@ def _persist_decisions(
 
     With ``replace_week`` the week's earlier verdicts go first, in the same
     transaction, so a bet that left the card does not keep a stale verdict.
+
+    Raises on failure, after rolling back, so the caller's stage reports an
+    error instead of a successful run that persisted nothing.
     """
     if not decisions and not replace_week:
         return 0
@@ -153,41 +186,9 @@ def _persist_decisions(
             now,
         ))
 
-    # `INSERT OR REPLACE` is SQLite-only; MySQL rejected every write here.
-    # Same upsert on the same primary key, spelled per backend.
-    columns = """
-        season, week, player_id, market, decision, merged_confidence, votes,
-        rationale, coordinator_override, agent_reports, decided_at
-    """
-    if get_backend() == "mysql":
-        sql = f"""
-            INSERT INTO agent_decisions ({columns})
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON DUPLICATE KEY UPDATE
-                decision=VALUES(decision),
-                merged_confidence=VALUES(merged_confidence),
-                votes=VALUES(votes),
-                rationale=VALUES(rationale),
-                coordinator_override=VALUES(coordinator_override),
-                agent_reports=VALUES(agent_reports),
-                decided_at=VALUES(decided_at)
-        """
-    else:
-        sql = f"""
-            INSERT INTO agent_decisions ({columns})
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(season, week, player_id, market) DO UPDATE SET
-                decision=excluded.decision,
-                merged_confidence=excluded.merged_confidence,
-                votes=excluded.votes,
-                rationale=excluded.rationale,
-                coordinator_override=excluded.coordinator_override,
-                agent_reports=excluded.agent_reports,
-                decided_at=excluded.decided_at
-        """
-
-    try:
-        with get_connection() as conn:
+    sql = _decision_upsert_sql()
+    with get_connection() as conn:
+        try:
             if replace_week:
                 execute(
                     "DELETE FROM agent_decisions WHERE season = ? AND week = ?",
@@ -197,10 +198,13 @@ def _persist_decisions(
             for row in rows:
                 execute(sql, row, conn=conn)
             conn.commit()
-        return len(rows)
-    except Exception as exc:
-        logger.error("Failed to persist agent decisions: %s", exc)
-        return 0
+        except Exception as exc:
+            conn.rollback()
+            logger.error("Failed to persist agent decisions: %s", exc)
+            raise RuntimeError(
+                f"Failed to persist {len(rows)} agent decisions for s={season} w={week}"
+            ) from exc
+    return len(rows)
 
 
 def run_all_agents(
@@ -229,6 +233,11 @@ def run_all_agents(
         One decision dict per player/market with keys: player_id, market,
         decision, merged_confidence, votes, rationale, override,
         agent_reports.
+
+    Raises
+    ------
+    RuntimeError
+        When the decisions cannot be persisted.
     """
     agents: List[BaseAgent] = [
         OddsAgent(),
@@ -283,14 +292,14 @@ def _print_decision_summary(decisions: List[Dict[str, Any]]) -> None:
     approved = [d for d in decisions if d["decision"] == "APPROVED"]
     rejected = [d for d in decisions if d["decision"] == "REJECTED"]
 
-    print(f"\nAgent Coordinator Summary")
-    print(f"========================")
+    print("\nAgent Coordinator Summary")
+    print("========================")
     print(f"Total decisions: {len(decisions)}")
     print(f"Approved: {len(approved)}")
     print(f"Rejected: {len(rejected)}")
 
     if approved:
-        print(f"\nApproved plays:")
+        print("\nApproved plays:")
         for d in sorted(approved, key=lambda x: x["merged_confidence"], reverse=True):
             pid = d.get("player_id", "?")
             mkt = d.get("market", "?")
@@ -299,7 +308,7 @@ def _print_decision_summary(decisions: List[Dict[str, Any]]) -> None:
             print(f"  {pid} {mkt}: conf={conf:.2f}{override}")
 
     if rejected:
-        print(f"\nRejected plays:")
+        print("\nRejected plays:")
         for d in rejected[:10]:
             pid = d.get("player_id", "?")
             mkt = d.get("market", "?")

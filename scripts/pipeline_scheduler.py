@@ -25,26 +25,33 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-_ACTIVE_STATUSES = (*QUEUED_STATUSES, "running")
+# A job in any of these states will still run the week; enqueueing another
+# would only stack duplicate runs and burn odds-API quota.
+ACTIVE_JOB_STATUSES = (*QUEUED_STATUSES, "running")
 
 
 def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _has_active_job(season: int, week: int) -> bool:
-    """True when a queued, retry-scheduled or running job exists for the season/week."""
-    marks = ", ".join("?" for _ in _ACTIVE_STATUSES)
+def active_job_for_week(season: int, week: int) -> tuple[str, str, str] | None:
+    """Return ``(job_id, run_id, status)`` of a queued, retry-scheduled or running job."""
+    placeholders = ", ".join("?" for _ in ACTIVE_JOB_STATUSES)
     row = fetchone(
         f"""
-        SELECT 1 FROM pipeline_jobs j
+        SELECT j.job_id, j.run_id, j.status
+        FROM pipeline_jobs j
         JOIN pipeline_runs r ON r.run_id = j.run_id
-        WHERE r.season = ? AND r.week = ? AND j.status IN ({marks})
+        WHERE r.season = ? AND r.week = ? AND j.job_type = 'nfl_weekly'
+          AND j.status IN ({placeholders})
+        ORDER BY j.created_at DESC
         LIMIT 1
         """,
-        (season, week, *_ACTIVE_STATUSES),
+        (season, week, *ACTIVE_JOB_STATUSES),
     )
-    return row is not None
+    if not row:
+        return None
+    return str(row[0]), str(row[1]), str(row[2])
 
 
 class PipelineScheduler:
@@ -77,9 +84,24 @@ class PipelineScheduler:
             # unreadable schedule raises, so it cannot pass as a quiet skip.
             logger.info("Skipping pregame run, no upcoming NFL week: %s", exc)
             return {"success": True, "status": "skipped", "reason": "offseason"}
-        if _has_active_job(season, week):
-            logger.info("Skipping pregame run, a job is already active for %s week %s", season, week)
-            return {"success": True, "status": "skipped", "reason": "active_job"}
+        active = active_job_for_week(season, week)
+        if active is not None:
+            job_id, run_id, status = active
+            logger.info(
+                "Skipping pregame run for %s week %s: run %s is already %s",
+                season,
+                week,
+                run_id,
+                status,
+            )
+            return {
+                "success": True,
+                "status": "skipped",
+                "reason": "active_job",
+                "active_status": status,
+                "run_id": run_id,
+                "job_id": job_id,
+            }
         # One key per interval window, so repeated ticks in a window dedupe to one job.
         window_seconds = config.pipeline.update_interval_minutes * 60
         bucket = int(_utcnow().timestamp()) // window_seconds

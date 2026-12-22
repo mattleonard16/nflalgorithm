@@ -6,6 +6,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from config import config
+from pipeline_jobs.service import JobService
+from schema_migrations import MigrationManager
 from scripts import pipeline_scheduler
 from utils.current_week import SeasonOverError
 
@@ -36,7 +39,9 @@ def harness(monkeypatch):
     monkeypatch.setattr(pipeline_scheduler, "_utcnow", lambda: state["now"])
     monkeypatch.setattr(pipeline_scheduler, "resolve_current_week", resolve)
     monkeypatch.setattr(
-        pipeline_scheduler, "fetchone", lambda *a, **k: (1,) if state["active"] else None
+        pipeline_scheduler,
+        "fetchone",
+        lambda *a, **k: ("job-0", "run-0", "running") if state["active"] else None,
     )
     monkeypatch.setattr(pipeline_scheduler, "JobService", FakeService)
     monkeypatch.setattr(pipeline_scheduler.config.pipeline, "update_interval_minutes", 360)
@@ -81,6 +86,11 @@ def test_active_job_for_the_week_blocks_enqueue(harness) -> None:
     assert state["calls"] == []
     assert result["status"] == "skipped"
     assert result["reason"] == "active_job"
+    assert (result["run_id"], result["job_id"], result["active_status"]) == (
+        "run-0",
+        "job-0",
+        "running",
+    )
 
 
 def test_offseason_blocks_enqueue(harness) -> None:
@@ -113,6 +123,77 @@ def test_scheduler_surfaces_enqueue_failure(harness, monkeypatch) -> None:
 
     with pytest.raises(RuntimeError, match="database unavailable"):
         scheduler.run_pregame_pipeline()
+
+
+@pytest.fixture()
+def job_database(tmp_path, monkeypatch) -> str:
+    db_path = str(tmp_path / "scheduler.db")
+    monkeypatch.setenv("DB_BACKEND", "sqlite")
+    monkeypatch.setenv("SQLITE_DB_PATH", db_path)
+    monkeypatch.setattr(config.database, "backend", "sqlite")
+    monkeypatch.setattr(config.database, "path", db_path)
+    MigrationManager(db_path).run()
+    return db_path
+
+
+def _scheduler_for(monkeypatch, season: int, week: int, clock: list[datetime] | None = None):
+    """A real scheduler on the migrated DB; only the week and the clock are stubbed."""
+    clock = clock if clock is not None else [T0]
+    scheduler = pipeline_scheduler.PipelineScheduler.__new__(pipeline_scheduler.PipelineScheduler)
+    monkeypatch.setattr(pipeline_scheduler, "resolve_current_week", lambda: (season, week))
+    monkeypatch.setattr(pipeline_scheduler, "_utcnow", lambda: clock[0])
+    monkeypatch.setattr(pipeline_scheduler.config.pipeline, "update_interval_minutes", 360)
+    return scheduler
+
+
+def _job_count() -> int:
+    from utils.db import fetchone
+
+    row = fetchone("SELECT COUNT(*) FROM pipeline_jobs")
+    return int(row[0]) if row else 0
+
+
+def test_scheduler_skips_while_a_job_for_the_week_is_queued(monkeypatch, job_database) -> None:
+    clock = [T0]
+    scheduler = _scheduler_for(monkeypatch, 2026, 3, clock)
+
+    first = scheduler.run_pregame_pipeline()
+    # A tick in the next window carries a different idempotency key, so only
+    # the active-job check keeps it from stacking a second run behind the first.
+    clock[0] = T0 + timedelta(minutes=360)
+    second = scheduler.run_pregame_pipeline()
+
+    assert first["status"] == "queued"
+    assert second["status"] == "skipped"
+    assert second["run_id"] == first["run_id"]
+    assert _job_count() == 1
+
+
+def test_scheduler_skips_while_a_job_is_running(monkeypatch, job_database) -> None:
+    job = JobService().create_pipeline_job(season=2026, week=3, source="api")
+    claimed = JobService().claim_next("worker-1")
+    assert claimed is not None and claimed.job_id == job.job_id
+
+    result = _scheduler_for(monkeypatch, 2026, 3).run_pregame_pipeline()
+
+    assert result["status"] == "skipped"
+    assert result["job_id"] == job.job_id
+    assert _job_count() == 1
+
+
+def test_scheduler_enqueues_when_only_other_weeks_or_finished_jobs_exist(
+    monkeypatch, job_database
+) -> None:
+    from utils.db import execute
+
+    JobService().create_pipeline_job(season=2026, week=2, source="api")
+    done = JobService().create_pipeline_job(season=2026, week=3, source="api")
+    execute("UPDATE pipeline_jobs SET status = 'completed' WHERE job_id = ?", (done.job_id,))
+
+    result = _scheduler_for(monkeypatch, 2026, 3).run_pregame_pipeline()
+
+    assert result["status"] == "queued"
+    assert _job_count() == 3
 
 
 @pytest.mark.parametrize("minutes", [0, -5])

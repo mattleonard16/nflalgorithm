@@ -45,6 +45,11 @@ logger = logging.getLogger(__name__)
 PUBLIC_VALUE_VISIBILITY_CONTRACT = "publication-safe-v1"
 
 
+# The NaN-safe row helper is shared with the NBA router; the short name stays
+# for callers that already import it from here.
+_records = json_records
+
+
 # ── Pydantic response models (Feature 2: Contract Hardening) ──────────
 
 

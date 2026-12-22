@@ -123,6 +123,20 @@ def rank_weekly_value_baseline(
     if quotes.empty:
         return pd.DataFrame(columns=RANKED_COLUMNS)
 
+    # American odds never fall strictly between -100 and +100, and
+    # implied_probability refuses them: drop a bad price cell rather than let
+    # one row abort the whole card.
+    valid_price = quotes["price"].map(_is_american_odds)
+    if not valid_price.all():
+        logger.warning(
+            "Dropping %d of %d quotes with an invalid over price",
+            int((~valid_price).sum()),
+            len(quotes),
+        )
+        quotes = quotes[valid_price].copy()
+        if quotes.empty:
+            return pd.DataFrame(columns=RANKED_COLUMNS)
+
     quotes["team_odds"] = None
     quotes["sigma"], unscored = apply_volatility_widening(
         quotes["sigma"], quotes.get("volatility_score")
@@ -178,8 +192,15 @@ def rank_weekly_value_baseline(
     return bets[RANKED_COLUMNS].reset_index(drop=True)
 
 
+def _is_american_odds(price: Any) -> bool:
+    if price is None or pd.isna(price):
+        return False
+    return abs(int(price)) >= 100
+
+
 def _has_under(under_price: Any) -> bool:
-    return not pd.isna(under_price) and int(under_price) != 0
+    # A bad under cell (0, 50) prices the over one-sided instead of de-vigging.
+    return _is_american_odds(under_price)
 
 
 def _fair_probabilities(price: Any, under_price: Any) -> tuple[float, float]:

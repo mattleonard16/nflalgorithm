@@ -22,6 +22,20 @@ logger = logging.getLogger(__name__)
 
 # ── Market-to-stat mapping ───────────────────────────────────────────
 
+# Projections carry the roster-form player_id ("DAL_ceedee_lamb") while stats
+# carry the abbreviated form ("DAL_c_lamb"), so joining on player_id alone
+# matches almost nothing. Bridge through nfl_roster_players' gsis_id, the same
+# key utils.grading.align_actuals_to_bets uses for bet grading. An id that maps
+# to more than one gsis_id in a season is ambiguous and falls back to a direct
+# player_id match, as does an id the roster does not know.
+_ROSTER_GSIS_BRIDGE = """
+    SELECT season, player_id, MIN(gsis_id) AS gsis_id
+    FROM nfl_roster_players
+    WHERE gsis_id IS NOT NULL AND gsis_id <> ''
+    GROUP BY season, player_id
+    HAVING COUNT(DISTINCT gsis_id) = 1
+"""
+
 # ── Outcome attribution ─────────────────────────────────────────────
 
 
@@ -208,39 +222,27 @@ def update_agent_performance(
     if not records:
         return 0
 
-    # `INSERT OR REPLACE` is SQLite-only and fails outright on MySQL. Same
-    # upsert on the same primary key, spelled per backend.
-    columns = """
-        season, week, agent_name, player_id, market,
-        recommendation, confidence, final_decision, outcome,
-        profit_units, correct, recorded_at
-    """
+    # `INSERT OR REPLACE` is SQLite-only; MySQL spells the same upsert on the
+    # same primary key `ON DUPLICATE KEY UPDATE`.
+    key_columns = ("season", "week", "agent_name", "player_id", "market")
+    value_columns = (
+        "recommendation",
+        "confidence",
+        "final_decision",
+        "outcome",
+        "profit_units",
+        "correct",
+        "recorded_at",
+    )
+    columns = ", ".join(key_columns + value_columns)
+    placeholders = ", ".join("?" for _ in key_columns + value_columns)
     if get_backend() == "mysql":
-        insert_sql = f"""
-        INSERT INTO agent_performance ({columns})
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE
-            recommendation=VALUES(recommendation),
-            confidence=VALUES(confidence),
-            final_decision=VALUES(final_decision),
-            outcome=VALUES(outcome),
-            profit_units=VALUES(profit_units),
-            correct=VALUES(correct),
-            recorded_at=VALUES(recorded_at)
-        """
+        updates = ", ".join(f"{c} = VALUES({c})" for c in value_columns)
+        conflict = f"ON DUPLICATE KEY UPDATE {updates}"
     else:
-        insert_sql = f"""
-        INSERT INTO agent_performance ({columns})
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(season, week, agent_name, player_id, market) DO UPDATE SET
-            recommendation=excluded.recommendation,
-            confidence=excluded.confidence,
-            final_decision=excluded.final_decision,
-            outcome=excluded.outcome,
-            profit_units=excluded.profit_units,
-            correct=excluded.correct,
-            recorded_at=excluded.recorded_at
-        """
+        updates = ", ".join(f"{c} = excluded.{c}" for c in value_columns)
+        conflict = f"ON CONFLICT({', '.join(key_columns)}) DO UPDATE SET {updates}"
+    insert_sql = f"INSERT INTO agent_performance ({columns}) VALUES ({placeholders}) {conflict}"
     executemany(insert_sql, records)
     logger.info("Inserted %d agent performance records for s=%d w=%d", len(records), season, week)
     return len(records)
@@ -612,22 +614,22 @@ def _load_actual_stat(
         select_expr = stat_col
         result_col = stat_col
 
-    # Bets carry roster-minted ids; stats rows may spell the same player another
-    # way, so fall back to the roster's gsis_id.
+    # Bets carry roster-minted ids (``DAL_ceedee_lamb``); stats rows spell the
+    # same player another way (``DAL_c_lamb``), so match through the roster's
+    # gsis_id. Only a player with no unambiguous roster gsis falls back to a raw
+    # player_id match, so one id can never pick up another player's stats row.
     query = f"""
-    SELECT {select_expr} FROM player_stats_enhanced
-    WHERE season = ? AND week = ? AND (
-        player_id = ?
-        OR gsis_id = (
-            SELECT r.gsis_id FROM nfl_roster_players r
-            WHERE r.season = ? AND r.player_id = ?
-              AND r.gsis_id IS NOT NULL AND r.gsis_id != ''
-            LIMIT 1
-        )
-    )
+    SELECT {select_expr} FROM player_stats_enhanced s
+    LEFT JOIN ({_ROSTER_GSIS_BRIDGE}) r
+        ON r.season = s.season AND r.player_id = ?
+    WHERE s.season = ? AND s.week = ?
+      AND (
+          s.gsis_id = r.gsis_id
+          OR (r.gsis_id IS NULL AND s.player_id = ?)
+      )
     """
     try:
-        df = read_dataframe(query, params=(season, week, player_id, season, player_id))
+        df = read_dataframe(query, params=(player_id, season, week, player_id))
     except Exception as exc:
         logger.warning(
             "Could not load the %s actual for %s in %s W%s: %s",
@@ -762,7 +764,7 @@ def main() -> None:
                 f"({tp['hit_rate']:.1%}), avg profit={tp['avg_profit']:.2f}"
             )
         if recs["recommendations"]:
-            print(f"\nRecommendations:")
+            print("\nRecommendations:")
             for rec in recs["recommendations"]:
                 print(f"  [{rec['tier']}] {rec['action']}: {rec['reason']}")
 
@@ -800,7 +802,7 @@ def _print_report_summary(report: Dict[str, Any]) -> None:
 
     recs = report.get("threshold_recommendations", {})
     if recs.get("recommendations"):
-        print(f"\nThreshold Recommendations:")
+        print("\nThreshold Recommendations:")
         for rec in recs["recommendations"]:
             print(f"  [{rec['tier']}] {rec['action']}: {rec['reason']}")
 

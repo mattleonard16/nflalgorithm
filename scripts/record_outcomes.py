@@ -624,6 +624,7 @@ def save_outcomes(outcomes: List[Dict]) -> None:
     print(f"  Record: {wins}-{losses}-{pushes}")
     print(f"  Profit: {profit_units:.2f} units")
     print(f"  ROI: {roi_pct:.2f}%")
+    # edge_at_placement is a fraction (see grade_bets); print it as a percent.
     print(f"  Avg edge: {avg_edge * 100:.1f}%")
     print(f"  Avg CLV: {f'{clv_avg:.1f} bp' if clv_avg is not None else 'unavailable'}")
 

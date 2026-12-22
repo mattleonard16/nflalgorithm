@@ -68,6 +68,28 @@ def test_a_post_kickoff_quote_is_never_priced(db) -> None:
     assert value_ranking.rank_weekly_value_baseline(SEASON, WEEK).empty
 
 
+def test_a_bad_price_cell_drops_that_quote_not_the_card(db) -> None:
+    _projection("wr1", mu=90.0)
+    _projection("wr2", mu=90.0)
+    _quote("wr1", line=60.5, as_of="2026-10-10T12:00:00+00:00", price=0)
+    _quote("wr2", line=60.5, as_of="2026-10-10T12:00:00+00:00")
+
+    bets = value_ranking.rank_weekly_value_baseline(SEASON, WEEK, min_edge=0.05)
+
+    assert set(bets["player_id"]) == {"wr2"}
+
+
+def test_a_bad_under_cell_prices_the_over_one_sided(db) -> None:
+    _projection("wr1", mu=90.0)
+    _quote("wr1", line=60.5, as_of="2026-10-10T12:00:00+00:00", price=-110, under=50)
+
+    bets = value_ranking.rank_weekly_value_baseline(SEASON, WEEK, min_edge=0.05)
+
+    assert bets["side"].tolist() == ["over"]
+    # No de-vig partner: the over's raw -110 implied probability, not 0.5.
+    assert bets.iloc[0]["implied_prob"] == pytest.approx(110 / 210)
+
+
 def test_stakes_follow_the_capped_kelly_fraction(db) -> None:
     _projection("wr1", mu=150.0)
     _quote("wr1", line=40.5, as_of="2026-10-10T12:00:00+00:00", price=+150, under=-200)

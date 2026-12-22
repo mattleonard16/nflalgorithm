@@ -50,10 +50,22 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+# One book's quote on one player prop in one week.
 _LINE_KEY = ["season", "week", "player_id", "market", "sportsbook"]
 
 
-def _load_odds_snapshots(seasons: List[int]) -> pd.DataFrame:
+def _load_gradeable_snapshots(seasons: List[int]) -> pd.DataFrame:
+    """Every gradeable odds snapshot for ``seasons``, with ``as_of`` parsed.
+
+    Screened through ``filter_gradeable_odds``: ``SimBook`` lines are derived
+    from the realized outcome, so a hit rate measured against them is
+    circular, and an unjoinable ``event_id`` cannot be tied to a game. A
+    ``_as_of_ts`` column holds the parsed timestamp so opening and closing are
+    picked chronologically rather than by TEXT comparison, which misorders
+    mixed UTC offsets (the same rule ``utils/clv.py`` applies). Rows whose
+    ``as_of`` does not parse are dropped with a warning rather than failing
+    the whole backfill.
+    """
     placeholders = ",".join("?" for _ in seasons)
     query = f"""
     SELECT season, week, event_id, player_id, market, sportsbook,
@@ -62,12 +74,20 @@ def _load_odds_snapshots(seasons: List[int]) -> pd.DataFrame:
     WHERE season IN ({placeholders})
     """
     odds = read_dataframe(query, params=tuple(seasons))
-    # SimBook lines come from the realized outcome, so a hit rate against them is
-    # circular, and an unjoinable event_id cannot be tied to a game.
-    gradeable = filter_gradeable_odds(odds)
-    if len(gradeable) < len(odds):
-        logger.info("Screened odds snapshots: %s", describe_excluded(odds))
-    return gradeable
+    if odds.empty:
+        return odds
+
+    excluded = describe_excluded(odds)
+    odds = filter_gradeable_odds(odds)
+    if excluded["gradeable"] < excluded["total"]:
+        logger.info("Screened odds snapshots out of line accuracy: %s", excluded)
+
+    odds["_as_of_ts"] = pd.to_datetime(odds["as_of"], errors="coerce", utc=True, format="mixed")
+    unparsed = int(odds["_as_of_ts"].isna().sum())
+    if unparsed:
+        logger.warning("Dropping %d odds snapshots with unparseable as_of", unparsed)
+        odds = odds[odds["_as_of_ts"].notna()]
+    return odds
 
 
 def _load_kickoffs(seasons: List[int]) -> pd.DataFrame:
@@ -90,16 +110,18 @@ def _load_kickoffs(seasons: List[int]) -> pd.DataFrame:
 
 
 def load_closing_lines(seasons: List[int]) -> pd.DataFrame:
-    """Load the last pre-kickoff odds snapshot per player/market/sportsbook/week.
+    """Load the last pre-kickoff gradeable snapshot per player/market/sportsbook/week.
 
     Delegates to ``resolve_closing_lines`` so the closing definition matches CLV:
     a post-kickoff in-game quote is never the close.
     """
     try:
-        odds = _load_odds_snapshots(seasons)
+        odds = _load_gradeable_snapshots(seasons)
         if odds.empty:
             return pd.DataFrame()
-        closing = resolve_closing_lines(odds, _load_kickoffs(seasons))
+        closing = resolve_closing_lines(
+            odds.drop(columns="_as_of_ts"), _load_kickoffs(seasons)
+        )
     except Exception as e:
         logger.error("Failed to load closing lines: %s", e)
         return pd.DataFrame()
@@ -122,20 +144,19 @@ def load_closing_lines(seasons: List[int]) -> pd.DataFrame:
 
 
 def load_opening_lines(seasons: List[int]) -> pd.DataFrame:
-    """Load the earliest (opening) odds snapshot per player/market/sportsbook/week.
+    """Load the earliest (opening) gradeable snapshot per player/market/sportsbook/week.
 
     Ordered by parsed timestamp: as_of text is not chronological across
     differing UTC offsets or fractional-second widths.
     """
     try:
-        odds = _load_odds_snapshots(seasons)
-        if odds.empty:
-            return pd.DataFrame()
-        odds["_ts"] = pd.to_datetime(odds["as_of"], utc=True, format="mixed")
+        odds = _load_gradeable_snapshots(seasons)
     except Exception as e:
         logger.error("Failed to load opening lines: %s", e)
         return pd.DataFrame()
-    earliest = odds.sort_values("_ts").drop_duplicates(_LINE_KEY, keep="first")
+    if odds.empty:
+        return pd.DataFrame()
+    earliest = odds.sort_values("_as_of_ts").drop_duplicates(_LINE_KEY, keep="first")
     return (
         earliest.rename(columns={"line": "open_line", "as_of": "open_as_of"})[
             [*_LINE_KEY, "open_line", "open_as_of"]
@@ -312,7 +333,6 @@ def compute_season_type_accuracy(df: pd.DataFrame) -> Dict[str, Dict]:
             continue
         model_error = (subset["mu"] - subset["actual"]).abs().mean()
         line_error = (subset["line"] - subset["actual"]).abs().mean()
-        model_beats = float(model_error < line_error) if len(subset) > 0 else 0.0
         results[label]["model_mae_vs_actual"] = round(float(model_error), 3)
         results[label]["line_mae_vs_actual"] = round(float(line_error), 3)
         results[label]["model_beat_line_rate"] = round(

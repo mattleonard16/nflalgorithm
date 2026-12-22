@@ -8,8 +8,24 @@ CLV test that reached the two-sided path skip in a clean checkout.
 from __future__ import annotations
 
 
+def _check_american(odds: float) -> None:
+    """Reject values that are not American odds.
+
+    American odds are at or below -100 or at or above +100; nothing lies
+    strictly between. A 0 or 50 is a bad cell, and converting it anyway
+    returns a plausible-looking probability (50 -> 0.667) that prices a bet.
+    The negated test also rejects NaN.
+    """
+    if not (odds <= -100 or odds >= 100):
+        raise ValueError(f"not valid American odds (must be <= -100 or >= +100): {odds!r}")
+
+
 def implied_probability(odds: int) -> float:
-    """Convert American odds to implied win probability, vig included."""
+    """Convert American odds to implied win probability, vig included.
+
+    Raises ``ValueError`` for values strictly between -100 and +100, or NaN.
+    """
+    _check_american(odds)
     if odds < 0:
         return abs(odds) / (abs(odds) + 100)
     return 100 / (odds + 100)
@@ -29,11 +45,17 @@ def implied_probability_no_vig(over_odds: int, under_odds: int) -> tuple[float, 
     raw_over = implied_probability(over_odds)
     raw_under = implied_probability(under_odds)
     total = raw_over + raw_under
+    if total <= 0:
+        raise ValueError("Implied probabilities summed to non-positive value")
     return raw_over / total, raw_under / total
 
 
 def american_to_decimal(odds: int) -> float:
-    """Convert American odds to decimal odds (total return per unit staked)."""
+    """Convert American odds to decimal odds (total return per unit staked).
+
+    Raises ``ValueError`` for values strictly between -100 and +100, or NaN.
+    """
+    _check_american(odds)
     if odds < 0:
         return 1 + 100 / abs(odds)
     return 1 + odds / 100

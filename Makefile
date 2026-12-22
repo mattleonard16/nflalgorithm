@@ -1,7 +1,7 @@
 # NFL Algorithm Professional Pipeline Makefile - UV Enhanced
 # Supports both UV and traditional venv for seamless transition
 
-.PHONY: help list-targets install install-uv install-venv runtime-preflight runtime-production-preflight doctor doctor-production doctor-freshness doctor-season doctor-preseason migrate test lint format validate mae-gate optimize dashboard api-preflight api-serve api api-prod-serve api-prod pipeline-worker pipeline-worker-once frontend-install frontend-dev frontend-build fullstack clean report validate-report backfill-accuracy run-agents ingest-nfl ingest-nba nba-train nba-predict nba-odds nba-value nba-risk nba-agents nba-full nba-train-pts nba-train-reb nba-train-ast nba-train-fg3m nba-grade nba-injuries nba-learn nba-report nba-tune nfl-train nfl-tune demo demo-up nba-importance nba-drift nba-calibrate nba-backtest week week-update week-predict week-train-predict week-refresh week-materialize week-grade week-lines week-research week-auto week-auto-refresh install-week-refresh db-analyze nfl-backtest nfl-replay production-run health
+.PHONY: help list-targets install install-uv install-venv runtime-preflight runtime-production-preflight doctor doctor-production doctor-freshness doctor-season doctor-preseason migrate test lint typecheck format validate requirements mae-gate dashboard api-preflight api-serve api api-prod-serve api-prod pipeline-worker pipeline-worker-once frontend-install frontend-dev frontend-build fullstack clean report validate-report backfill-accuracy run-agents ingest-nfl ingest-nba nba-train nba-predict nba-odds nba-value nba-risk nba-agents nba-full nba-train-pts nba-train-reb nba-train-ast nba-train-fg3m nba-grade nba-injuries nba-learn nba-report nba-tune nfl-train nfl-tune demo demo-up nba-importance nba-drift nba-calibrate nba-backtest week week-update week-predict week-train-predict week-refresh week-materialize week-grade week-lines week-research week-auto week-auto-refresh install-week-refresh db-analyze nfl-backtest nfl-replay context-eval production-run health
 
 # Load a Make-compatible local environment file without adding a dotenv dependency.
 ENV_FILE ?= .env
@@ -24,7 +24,10 @@ SEASON_PHASE ?= pre-run
 NFL_SEASONS ?=
 HISTORY_SEASONS ?=
 REFRESH_HISTORY ?= 0
-THROUGH_WEEK ?= 18
+# ingest-nfl only: last week of the newest season in NFL_SEASONS. Earlier
+# seasons are always ingested in full, matching prepare_nfl_week's history
+# refresh (through week 22); 22 here means "everything published".
+THROUGH_WEEK ?= 22
 MIGRATION_BACKUP_DIR ?= migration_backup
 
 comma := ,
@@ -107,7 +110,7 @@ help:
 	@echo "  make pipeline-worker-once"
 	@echo "  make health SEASON=2026 WEEK=1"
 	@echo ""
-	@echo "Quality: make test | make lint | make format"
+	@echo "Quality: make test | make lint | make typecheck | make format"
 	@echo "Evaluation: make validate SEASON=2025 WEEKS='1 2 3'"
 	@echo "All target names: make list-targets"
 
@@ -157,6 +160,7 @@ install-venv:
 	python3.13 -m venv venv; \
 	venv/bin/pip install --upgrade pip; \
 	venv/bin/pip install -r requirements.txt; \
+	venv/bin/pip install --group dev; \
 	end_time=$$(date +%s); \
 	duration=$$((end_time - start_time)); \
 	echo "Creating directories..."; \
@@ -189,20 +193,28 @@ test:
 	fi; \
 	exit $$rc
 
-# Linting with environment detection
+# Linting with environment detection: ruff (pyflakes rules), the same check CI
+# blocks on. mypy lives in `typecheck` because the tree still carries known
+# type errors; folding it in here would fail dev-setup and production-check on
+# that backlog rather than on a regression.
 lint:
-	@echo "Running mypy type checking with $(ENV_TYPE)..."
+	@echo "Running ruff with $(ENV_TYPE)..."
 	@start_time=$$(date +%s); \
-	$(PYTHON) -m mypy . --ignore-missing-imports; \
+	$(PYTHON) -m ruff check .; \
 	rc=$$?; \
 	end_time=$$(date +%s); \
 	duration=$$((end_time - start_time)); \
 	if [ $$rc -eq 0 ]; then \
 		echo "Linting complete in $${duration}s!"; \
 	else \
-		echo "Linting FAILED (exit $$rc) after $${duration}s" >&2; \
+		echo "Linting FAILED after $${duration}s (ruff exit $$rc)" >&2; \
 	fi; \
 	exit $$rc
+
+# Type checking. Exits non-zero while the mypy backlog stands; not yet a gate.
+typecheck:
+	@echo "Running mypy with $(ENV_TYPE)..."
+	@$(PYTHON) -m mypy . --ignore-missing-imports
 
 # Code formatting with environment detection
 format:
@@ -241,12 +253,6 @@ mae-gate:
 		--season $(SEASON) --week $(WEEK) \
 		$(if $(strip $(BASELINE)),--baseline $(BASELINE) --tolerance-pct $(or $(strip $(TOLERANCE_PCT)),10),) \
 		--output logs/metrics/nfl-mae-gate-$(SEASON)-w$(WEEK).json
-
-# Hyperparameter optimization with environment detection
-optimize:
-	@echo "Running Optuna hyperparameter optimization with $(ENV_TYPE)..."
-	$(PYTHON) -m scripts.optuna_optimization
-	@echo "Optimization complete! Check optuna.db for results"
 
 
 # Launch dashboard with environment detection
@@ -465,6 +471,13 @@ nfl-replay:
 	@test -n "$(SEASON)" || { echo "SEASON is required, e.g. make nfl-replay SEASON=2025 DATABASE=/tmp/replay.db"; exit 1; }
 	@test -n "$(DATABASE)" || { echo "DATABASE is required: a scratch copy of nfl_data.db"; exit 1; }
 	$(DB_ENV) $(PYTHON) -m scripts.run_nfl_backtest replay --season $(SEASON) --database $(DATABASE) $(if $(strip $(WEEKS)),--weeks $(WEEKS),) $(if $(strip $(LABEL)),--label $(LABEL),) $(if $(strip $(CONTEXT_FACTORS)),--context-factors $(CONTEXT_FACTORS),) $(if $(strip $(OUTPUT)),--output $(OUTPUT),) $(if $(strip $(ROWS_OUTPUT)),--rows-output $(ROWS_OUTPUT),)
+
+# Score each context factor on core players against a prior-games-only baseline
+# (punch item 31). Needs ingested history, not the private model.
+# Usage: make context-eval [SEASONS=2024,2025] [HALFLIFE=4]
+CONTEXT_EVAL_SEASONS ?= 2024,2025
+context-eval:
+	$(DB_ENV) $(PYTHON) -m scripts.evaluate_context_factors --seasons $(if $(strip $(SEASONS)),$(SEASONS),$(CONTEXT_EVAL_SEASONS)) $(if $(strip $(HALFLIFE)),--halflife $(HALFLIFE),)
 
 run-agents:
 	$(call require_season_week)
@@ -751,10 +764,17 @@ add-dep:
 	if command -v uv >/dev/null 2>&1 && [ -f "pyproject.toml" ]; then \
 		echo "Adding $(PKG) with UV..."; \
 		uv add $(PKG); \
-		echo "Added $(PKG) to pyproject.toml and uv.lock"; \
+		$(MAKE) requirements; \
+		echo "Added $(PKG) to pyproject.toml, uv.lock, and requirements.txt"; \
 	else \
 		echo "Adding $(PKG) with pip..."; \
 		$(PIP_INSTALL) $(PKG); \
-		$(PYTHON) -m pip freeze > requirements.txt; \
-		echo "Added $(PKG) and updated requirements.txt"; \
+		echo "Installed $(PKG) into venv only. requirements.txt is generated from uv.lock:"; \
+		echo "add $(PKG) to pyproject.toml, then run 'uv lock && make requirements'."; \
 	fi
+
+# requirements.txt is an export of uv.lock (runtime deps only, pinned), used by
+# Dockerfile.api, the venv fallback, and pip-audit. Regenerate after any lock change.
+requirements:
+	uv export --frozen --no-dev --no-hashes --no-emit-project --format requirements.txt \
+		-o requirements.txt
