@@ -143,6 +143,16 @@ class NFLPropScraper:
         return stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
 
     @staticmethod
+    def _week_kickoffs(schedule: pd.DataFrame) -> pd.Series:
+        """Parse the requested week's kickoffs, failing loud when any is unknown."""
+        if schedule.empty or "kickoff_utc" not in schedule:
+            raise RuntimeError("Requested-week schedule has no kickoff timestamps")
+        kickoffs = pd.to_datetime(schedule["kickoff_utc"], errors="coerce", utc=True)
+        if kickoffs.isna().any():
+            raise RuntimeError("Requested-week schedule contains missing kickoff timestamps")
+        return kickoffs
+
+    @staticmethod
     def _split_schedule(
         schedule: pd.DataFrame, now: pd.Timestamp | None = None
     ) -> tuple[pd.DataFrame, int, pd.Timestamp]:
@@ -152,11 +162,7 @@ class NFLPropScraper:
         parsed ``kickoff_ts`` column. Only upcoming games have a pregame line
         left to capture, so they alone form the coverage denominator.
         """
-        if schedule.empty or "kickoff_utc" not in schedule:
-            raise RuntimeError("Requested-week schedule has no kickoff timestamps")
-        kickoffs = pd.to_datetime(schedule["kickoff_utc"], errors="coerce", utc=True)
-        if kickoffs.isna().any():
-            raise RuntimeError("Requested-week schedule contains missing kickoff timestamps")
+        kickoffs = NFLPropScraper._week_kickoffs(schedule)
         as_of = NFLPropScraper._as_of(now)
         is_upcoming = kickoffs > as_of
         upcoming = schedule.loc[is_upcoming].assign(kickoff_ts=kickoffs[is_upcoming])
@@ -428,12 +434,12 @@ class NFLPropScraper:
             if fallback_snapshot:
                 logger.warning(
                     "Failed to fetch NFL events (%s); using fallback snapshot",
-                    e,
+                    redact_api_key(str(e)),
                 )
                 events = fallback_snapshot.get("events", [])
                 source_statuses.add("FALLBACK-SNAPSHOT")
             else:
-                logger.error(f"Failed to fetch NFL events: {e}")
+                logger.error("Failed to fetch NFL events: %s", redact_api_key(str(e)))
                 return []
 
         snapshot["events"] = events

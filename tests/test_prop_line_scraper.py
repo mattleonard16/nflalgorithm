@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import pytest
+import requests
 
 from scripts.prop_line_scraper import NFLPropScraper
 
@@ -116,3 +119,20 @@ def test_same_name_on_both_rosters_stays_unresolved() -> None:
 
     assert info["team_guessed"] is True
     assert scraper.last_weekly_audit["team_unresolved"] == 1
+
+
+def test_failed_events_request_log_never_carries_the_api_key(caplog):
+    # requests puts the full URL, apiKey included, into the HTTPError message.
+    scraper = NFLPropScraper(odds_api_key="sk-secret-123")
+    scraper.client = Mock()
+    scraper.client.get.side_effect = requests.HTTPError(
+        "401 Client Error for url: https://api.test/v4/sports/americanfootball_nfl/events"
+        "?apiKey=sk-secret-123"
+    )
+
+    with caplog.at_level("WARNING", logger="scripts.prop_line_scraper"):
+        rows = scraper.get_upcoming_week_props(week=1, season=2026, allow_synthetic=False)
+
+    assert rows == []
+    assert "sk-secret-123" not in caplog.text
+    assert "apiKey=***" in caplog.text

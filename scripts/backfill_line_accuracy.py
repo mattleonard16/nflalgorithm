@@ -18,7 +18,9 @@ import numpy as np
 import pandas as pd
 
 from config import config
+from utils.clv import resolve_closing_lines
 from utils.db import read_dataframe, write_dataframe
+from utils.live_odds import kickoffs_from_games
 from utils.nfl_markets import DATABASE_STAT_COLUMNS, melt_actuals
 from utils.odds_quality import describe_excluded, filter_gradeable_odds
 
@@ -60,19 +62,18 @@ def _load_gradeable_snapshots(seasons: List[int]) -> pd.DataFrame:
     circular, and an unjoinable ``event_id`` cannot be tied to a game. A
     ``_as_of_ts`` column holds the parsed timestamp so opening and closing are
     picked chronologically rather than by TEXT comparison, which misorders
-    mixed UTC offsets (the same rule ``utils/clv.py`` applies).
+    mixed UTC offsets (the same rule ``utils/clv.py`` applies). Rows whose
+    ``as_of`` does not parse are dropped with a warning rather than failing
+    the whole backfill.
     """
     placeholders = ",".join("?" for _ in seasons)
     query = f"""
-    SELECT event_id, season, week, player_id, market, sportsbook, line, price, as_of
+    SELECT season, week, event_id, player_id, market, sportsbook,
+           line, price, as_of
     FROM weekly_odds
     WHERE season IN ({placeholders})
     """
-    try:
-        odds = read_dataframe(query, params=tuple(seasons))
-    except Exception as e:
-        logger.error("Failed to load odds snapshots: %s", e)
-        return pd.DataFrame()
+    odds = read_dataframe(query, params=tuple(seasons))
     if odds.empty:
         return odds
 
@@ -89,30 +90,79 @@ def _load_gradeable_snapshots(seasons: List[int]) -> pd.DataFrame:
     return odds
 
 
-def _pick_snapshot(odds: pd.DataFrame, latest: bool) -> pd.DataFrame:
-    """One row per ``_LINE_KEY``: the latest snapshot, or the earliest."""
-    if odds.empty:
-        return pd.DataFrame()
-    grouped = odds.groupby(_LINE_KEY, dropna=False)["_as_of_ts"]
-    idx = grouped.idxmax() if latest else grouped.idxmin()
-    return odds.loc[idx].sort_values(["season", "week", "player_id"]).reset_index(drop=True)
+def _load_kickoffs(seasons: List[int]) -> pd.DataFrame:
+    """Kickoff per game, or an empty frame when no schedule is available.
+
+    An empty frame makes ``resolve_closing_lines`` fall back to the latest
+    snapshot, which is the pre-kickoff-cut behavior; a missing schedule must
+    not drop the whole backfill.
+    """
+    placeholders = ",".join("?" for _ in seasons)
+    try:
+        games = read_dataframe(
+            f"SELECT game_id, kickoff_utc FROM games WHERE season IN ({placeholders})",
+            params=tuple(seasons),
+        )
+    except Exception as e:
+        logger.warning("No kickoff schedule, closing lines are not kickoff-cut: %s", e)
+        return pd.DataFrame(columns=["event_id", "kickoff_utc"])
+    return kickoffs_from_games(games)
 
 
 def load_closing_lines(seasons: List[int]) -> pd.DataFrame:
-    """Load the latest (closing) gradeable snapshot per player/market/sportsbook/week."""
-    picked = _pick_snapshot(_load_gradeable_snapshots(seasons), latest=True)
-    if picked.empty:
-        return picked
-    return picked[[*_LINE_KEY, "line", "price", "as_of"]]
+    """Load the last pre-kickoff gradeable snapshot per player/market/sportsbook/week.
+
+    Delegates to ``resolve_closing_lines`` so the closing definition matches CLV:
+    a post-kickoff in-game quote is never the close.
+    """
+    try:
+        odds = _load_gradeable_snapshots(seasons)
+        if odds.empty:
+            return pd.DataFrame()
+        closing = resolve_closing_lines(
+            odds.drop(columns="_as_of_ts"), _load_kickoffs(seasons)
+        )
+    except Exception as e:
+        logger.error("Failed to load closing lines: %s", e)
+        return pd.DataFrame()
+    if closing.empty:
+        return pd.DataFrame()
+
+    # SNAPSHOT_KEY is per event; this report keys by season/week, so attach them.
+    weeks = odds[["event_id", "season", "week"]].drop_duplicates("event_id")
+    closing = closing.merge(weeks, on="event_id", how="left")
+    closing["_ts"] = pd.to_datetime(closing["closed_at"], utc=True, format="mixed")
+    closing = closing.sort_values("_ts").drop_duplicates(_LINE_KEY, keep="last")
+    closing = closing.rename(
+        columns={"close_line": "line", "close_price": "price", "closed_at": "as_of"}
+    )
+    return (
+        closing[[*_LINE_KEY, "line", "price", "as_of"]]
+        .sort_values(["season", "week", "player_id"])
+        .reset_index(drop=True)
+    )
 
 
 def load_opening_lines(seasons: List[int]) -> pd.DataFrame:
-    """Load the earliest (opening) gradeable snapshot per player/market/sportsbook/week."""
-    picked = _pick_snapshot(_load_gradeable_snapshots(seasons), latest=False)
-    if picked.empty:
-        return picked
-    return picked[[*_LINE_KEY, "line", "as_of"]].rename(
-        columns={"line": "open_line", "as_of": "open_as_of"}
+    """Load the earliest (opening) gradeable snapshot per player/market/sportsbook/week.
+
+    Ordered by parsed timestamp: as_of text is not chronological across
+    differing UTC offsets or fractional-second widths.
+    """
+    try:
+        odds = _load_gradeable_snapshots(seasons)
+    except Exception as e:
+        logger.error("Failed to load opening lines: %s", e)
+        return pd.DataFrame()
+    if odds.empty:
+        return pd.DataFrame()
+    earliest = odds.sort_values("_as_of_ts").drop_duplicates(_LINE_KEY, keep="first")
+    return (
+        earliest.rename(columns={"line": "open_line", "as_of": "open_as_of"})[
+            [*_LINE_KEY, "open_line", "open_as_of"]
+        ]
+        .sort_values(["season", "week", "player_id"])
+        .reset_index(drop=True)
     )
 
 

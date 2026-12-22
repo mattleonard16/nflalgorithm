@@ -6,12 +6,12 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-import nflreadpy as nfl
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from config import config
 from pipeline_jobs.service import QUEUED_STATUSES, JobService
+from utils.current_week import SeasonOverError, resolve_current_week
 from utils.db import fetchone
 
 config.logs_dir.mkdir(parents=True, exist_ok=True)
@@ -30,8 +30,12 @@ logger = logging.getLogger(__name__)
 ACTIVE_JOB_STATUSES = (*QUEUED_STATUSES, "running")
 
 
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def active_job_for_week(season: int, week: int) -> tuple[str, str, str] | None:
-    """Return ``(job_id, run_id, status)`` of an in-flight job for the week."""
+    """Return ``(job_id, run_id, status)`` of a queued, retry-scheduled or running job."""
     placeholders = ", ".join("?" for _ in ACTIVE_JOB_STATUSES)
     row = fetchone(
         f"""
@@ -58,9 +62,13 @@ class PipelineScheduler:
         self.setup_jobs()
 
     def setup_jobs(self) -> None:
+        minutes = config.pipeline.update_interval_minutes
+        if minutes <= 0:
+            # The run key divides time by the interval; zero or less has no window.
+            raise ValueError(f"NFL_PIPELINE_INTERVAL_MINUTES must be positive, got {minutes}")
         self.scheduler.add_job(
             func=self.run_pregame_pipeline,
-            trigger=IntervalTrigger(minutes=config.pipeline.update_interval_minutes),
+            trigger=IntervalTrigger(minutes=minutes),
             id="canonical_pregame_refresh",
             name="Canonical NFL Pregame Refresh",
             replace_existing=True,
@@ -69,13 +77,18 @@ class PipelineScheduler:
 
     def run_pregame_pipeline(self) -> dict[str, Any]:
         """Resolve the active NFL week and enqueue the fail-closed production path."""
-        season = int(nfl.get_current_season(roster=True))
-        week = int(nfl.get_current_week())
+        try:
+            season, week = resolve_current_week()
+        except SeasonOverError as exc:
+            # Only a fully played schedule is the offseason. A missing or
+            # unreadable schedule raises, so it cannot pass as a quiet skip.
+            logger.info("Skipping pregame run, no upcoming NFL week: %s", exc)
+            return {"success": True, "status": "skipped", "reason": "offseason"}
         active = active_job_for_week(season, week)
         if active is not None:
             job_id, run_id, status = active
             logger.info(
-                "Skipping enqueue for %s week %s: run %s is already %s",
+                "Skipping pregame run for %s week %s: run %s is already %s",
                 season,
                 week,
                 run_id,
@@ -84,12 +97,14 @@ class PipelineScheduler:
             return {
                 "success": True,
                 "status": "skipped",
-                "reason": f"run {run_id} already {status}",
+                "reason": "active_job",
+                "active_status": status,
                 "run_id": run_id,
                 "job_id": job_id,
             }
-        now = datetime.now(timezone.utc)
-        bucket = now.strftime("%Y%m%dT%H%M")
+        # One key per interval window, so repeated ticks in a window dedupe to one job.
+        window_seconds = config.pipeline.update_interval_minutes * 60
+        bucket = int(_utcnow().timestamp()) // window_seconds
         job = JobService().create_pipeline_job(
             season=season,
             week=week,
