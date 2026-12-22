@@ -15,7 +15,12 @@ import pytest
 
 from config import config
 from schema_migrations import MigrationManager
-from scripts.record_outcomes import compute_and_save_clv, grade_bets, save_outcomes
+from scripts.record_outcomes import (
+    compute_and_save_clv,
+    grade_bets,
+    save_outcomes,
+    settle_user_bets,
+)
 from utils.db import execute, fetchall, fetchone
 
 SEASON = 2025
@@ -534,3 +539,94 @@ def test_synthetic_lines_are_never_graded(card_database) -> None:
     outcomes = grade_bets(2026, 1)
 
     assert [o["sportsbook"] for o in outcomes] == ["DraftKings"]
+
+
+# ---------------------------------------------------------------------------
+# settle_user_bets
+# ---------------------------------------------------------------------------
+
+
+def _slip(
+    bet_id: str,
+    player_id: str,
+    *,
+    side: str = "over",
+    line: float = 64.5,
+    stake_units: float = 1.0,
+    stake_dollars: float | None = None,
+) -> None:
+    execute(
+        "INSERT OR IGNORE INTO users (id, email, password_hash, created_at, updated_at) "
+        "VALUES ('user-1', 'user@example.com', 'unused', ?, ?)",
+        (NOW.isoformat(), NOW.isoformat()),
+    )
+    execute(
+        """
+        INSERT INTO user_bets (
+            id, user_id, season, week, player_id, market, sportsbook, side,
+            line, price, stake_units, stake_dollars, placed_at
+        ) VALUES (?, 'user-1', ?, ?, ?, 'receiving_yards', 'DraftKings', ?, ?, -110, ?, ?, ?)
+        """,
+        (
+            bet_id, SEASON, WEEK, player_id, side, line, stake_units, stake_dollars,
+            NOW.isoformat(),
+        ),
+    )
+
+
+def _settled(bet_id: str) -> tuple:
+    return fetchone(
+        "SELECT outcome, actual_result, profit_units, profit_dollars, graded_at IS NOT NULL "
+        "FROM user_bets WHERE id = ?",
+        (bet_id,),
+    )
+
+
+def test_a_slip_bet_settles_at_the_stake_the_user_placed(final_game):
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    _slip("won", "BUF_receiver_a", stake_units=2.0, stake_dollars=50.0)
+    _slip("lost", "BUF_receiver_a", side="under", stake_units=3.0)
+
+    assert settle_user_bets(SEASON, WEEK) == 2
+
+    win = 100 / 110
+    assert _settled("won") == ("win", 71.0, pytest.approx(2 * win), pytest.approx(50 * win), 1)
+    assert _settled("lost") == ("loss", 71.0, -3.0, None, 1)
+
+
+def test_a_slip_bet_stays_pending_until_its_game_is_final(final_game):
+    _game(PENDING_GAME, FUTURE_KICKOFF)
+    _roster("00-0000009", "KC_receiver_b", "KC")
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    _slip("later", "KC_receiver_b")
+
+    assert settle_user_bets(SEASON, WEEK) == 0
+    assert _settled("later") == (None, None, None, None, 0)
+
+
+def test_a_slip_bet_on_a_player_who_sat_out_is_a_push(final_game):
+    _roster("00-0000009", "BUF_inactive", "BUF")
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    _slip("sat", "BUF_inactive")
+
+    settle_user_bets(SEASON, WEEK)
+
+    assert _settled("sat")[:3] == ("push", None, 0.0)
+
+
+def test_a_slip_bet_on_an_unknown_player_is_left_pending(final_game):
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    _slip("typo", "BUF_nobody")
+
+    assert settle_user_bets(SEASON, WEEK) == 0
+
+
+def test_settling_again_applies_a_stat_correction(final_game):
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    _slip("bet", "BUF_receiver_a")
+    settle_user_bets(SEASON, WEEK)
+
+    execute("UPDATE player_stats_enhanced SET receiving_yards = 60")
+    settle_user_bets(SEASON, WEEK)
+
+    assert _settled("bet")[:3] == ("loss", 60.0, -1.0)

@@ -1558,7 +1558,8 @@ async def get_user_stats(current_user: UserResponse = Depends(get_current_user))
                 SUM(CASE WHEN outcome = 'loss' THEN 1 ELSE 0 END) as losses,
                 SUM(CASE WHEN outcome = 'push' THEN 1 ELSE 0 END) as pushes,
                 SUM(COALESCE(profit_units, 0)) as total_profit,
-                AVG(model_edge) as avg_edge
+                AVG(model_edge) as avg_edge,
+                SUM(CASE WHEN outcome IN ('win', 'loss') THEN stake_units ELSE 0 END) as risked
             FROM user_bets
             WHERE user_id = ?
         """
@@ -1582,7 +1583,10 @@ async def get_user_stats(current_user: UserResponse = Depends(get_current_user))
         total_profit = result[4] or 0.0
         avg_edge = result[5] or 0.0
 
-        roi = (total_profit / total_bets * 100) if total_bets > 0 else 0.0
+        # Pending bets have risked nothing yet and a push returns its stake.
+        risked = result[6] or 0.0
+
+        roi = (total_profit / risked * 100) if risked > 0 else 0.0
 
         return {
             "total_bets": total_bets,
