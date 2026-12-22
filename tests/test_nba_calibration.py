@@ -99,12 +99,15 @@ def _seed_bet_outcomes(
             f"2026-02-17T11:{i:02d}:00",
         ))
 
+    # The calibrator fits on the stored pre-calibration p_win; seed it as
+    # implied (0.5) + edge so the expectations below read in edge terms.
+    rows = [(*r[:15], 0.5 + edge, r[15]) for r in rows]
     executemany(
         "INSERT OR IGNORE INTO nba_bet_outcomes "
         "(bet_id, season, game_date, player_id, player_name, market, sportsbook, "
         "side, line, price, actual_result, result, profit_units, confidence_tier, "
-        "edge_at_placement, recorded_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "edge_at_placement, p_win, recorded_at) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         rows,
     )
 
@@ -266,7 +269,7 @@ class TestWellCalibratedInput:
     def test_calibrated_prob_stays_near_true_rate(self, db):
         """When predicted ≈ observed freq, calibration should not distort much.
 
-        Create synthetic data where edge_at_placement ~ 0.10 (p_raw proxy ~ 0.60)
+        Create synthetic data where stored p_win = 0.60
         and 60% of outcomes are wins -> calibrated 0.60 should stay near 0.60.
         """
         # Build 100 rows: 60% win rate at edge ~0.10
@@ -279,7 +282,7 @@ class TestWellCalibratedInput:
         cal = NBACalibrator()
         cal.fit(min_samples=50)
 
-        # p_raw proxy for edge=0.10: 0.10 + 0.5 = 0.60
+        # stored p_win for edge=0.10 in the seed helper: 0.60
         p_raw = 0.60
         result = cal.calibrate(p_raw, "pts")
         # Allow 15% deviation — isotonic regression can shift due to binning

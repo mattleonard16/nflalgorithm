@@ -53,7 +53,7 @@ def grade_nba_bets(game_date: str) -> List[Dict]:
         SELECT
             season, game_date, player_id, player_name, event_id, team,
             market, sportsbook, line, over_price, under_price, mu, sigma, p_win,
-            edge_percentage, expected_roi, kelly_fraction, confidence, side,
+            p_win_raw, edge_percentage, expected_roi, kelly_fraction, confidence, side,
             generated_at
         FROM nba_materialized_value_view
         WHERE game_date = ?
@@ -124,6 +124,15 @@ def grade_nba_bets(game_date: str) -> List[Dict]:
         profit_units = calculate_profit_units(result, price)
         confidence_tier = get_confidence_tier(edge_pct)
 
+        # Pre-calibration probability for the graded side: p_win_raw when the
+        # card was calibrated, else p_win. The calibrator is fit on this.
+        p_win_model = pred.get("p_win_raw")
+        if p_win_model is None or pd.isna(p_win_model):
+            p_win_model = pred.get("p_win")
+        p_win_model = (
+            None if p_win_model is None or pd.isna(p_win_model) else float(p_win_model)
+        )
+
         player_name = pred["player_name"]
         if player_name is None or (isinstance(player_name, float) and pd.isna(player_name)):
             if not player_actuals.empty:
@@ -148,6 +157,7 @@ def grade_nba_bets(game_date: str) -> List[Dict]:
             "profit_units": profit_units,
             "confidence_tier": confidence_tier,
             "edge_at_placement": float(edge_pct),
+            "p_win": p_win_model,
             "recorded_at": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -183,9 +193,9 @@ def save_nba_outcomes(outcomes: List[Dict]) -> None:
         INSERT OR REPLACE INTO nba_bet_outcomes (
             bet_id, season, game_date, player_id, player_name, market,
             sportsbook, side, line, placed_at_line, price, actual_result, result,
-            profit_units, confidence_tier, edge_at_placement, recorded_at
+            profit_units, confidence_tier, edge_at_placement, p_win, recorded_at
         ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
         )
     """
 
@@ -207,6 +217,7 @@ def save_nba_outcomes(outcomes: List[Dict]) -> None:
             o["profit_units"],
             o["confidence_tier"],
             o["edge_at_placement"],
+            o.get("p_win"),
             o["recorded_at"],
         )
         for o in outcomes

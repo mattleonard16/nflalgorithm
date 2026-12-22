@@ -25,6 +25,7 @@ from api.records import json_records
 from utils.best_line import best_line_per_bet
 from utils.db import fetchall, fetchone, read_dataframe
 from utils.grading import settled_roi_pct, settled_win_rate_pct
+from utils.nba_schedule import load_schedule
 
 log = logging.getLogger(__name__)
 
@@ -302,7 +303,11 @@ def nba_meta() -> NbaMeta:
 
 
 def _games_on(game_date: str) -> list[NbaGame]:
-    """Games on a date: the live scoreboard for today, box scores for the past."""
+    """Games on a date: the live scoreboard for today, box scores for the past.
+
+    A date with no box scores yet (a future slate projected pregame) falls back
+    to the stored nba_schedule the projection pipeline built its slate from.
+    """
     if game_date == date.today().isoformat():
         return [NbaGame(**game) for game in _fetch_live_schedule()]
 
@@ -316,6 +321,17 @@ def _games_on(game_date: str) -> list[NbaGame]:
         "ORDER BY game_id",
         (game_date,),
     )
+    if not rows:
+        return [
+            NbaGame(
+                game_id=str(g["game_id"]),
+                game_date=str(g["game_date"]),
+                home_team=str(g["home_team"]),
+                away_team=str(g["away_team"]),
+                status=g.get("status") or "Scheduled",
+            )
+            for g in load_schedule(game_date)
+        ]
     return [
         NbaGame(
             game_id=str(r[0]),

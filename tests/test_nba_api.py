@@ -199,6 +199,22 @@ class TestNbaProjections:
         assert data["games_count"] == 1
 
 
+    def test_a_future_slate_shows_its_scheduled_opponent(self, client, db, mock_schedule):
+        """Pregame projections for a date with no box scores read the stored schedule."""
+        from utils.nba_schedule import save_schedule
+
+        save_schedule(
+            [{"game_id": "0022500099", "game_date": "2099-01-12", "home_team": "PHI", "away_team": "BOS"}]
+        )
+        _seed_projection("2099-01-12")
+        data = client.get("/api/nba/projections", params={"game_date": "2099-01-12"}).json()
+        assert data["projections"][0]["matchup"] == "BOS @ PHI"
+        games = client.get("/api/nba/schedule", params={"game_date": "2099-01-12"}).json()["games"]
+        assert [(g["home_team"], g["away_team"], g["status"]) for g in games] == [
+            ("PHI", "BOS", "Scheduled")
+        ]
+
+
 class TestNbaPlayers:
     def test_players_returns_ok(self, client, db):
         resp = client.get("/api/nba/players")

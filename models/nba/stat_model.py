@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
-from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +38,11 @@ from sklearn.linear_model import Ridge
 from sklearn.model_selection import TimeSeriesSplit
 
 from sports.markets import get_sport
+from models.nba.model_meta import model_saw_target_date, write_model_meta
 from utils.db import executemany, read_dataframe
+from utils.nba_defense import attach_point_in_time
+from utils.nba_injury_adjustments import pregame_out_player_ids
+from utils.nba_schedule import append_target_rows, get_slate, load_slate_players, season_for_date
 from utils.nba_sigma import compute_player_sigma
 from utils.nba_usage import compute_usage_features
 
@@ -201,6 +204,12 @@ def _engineer_features(df: pd.DataFrame, market: str) -> pd.DataFrame:
     # Usage features (fga_share, min_share, usage_delta)
     if "fga" in df.columns and "min" in df.columns:
         df = compute_usage_features(df)
+        # compute_usage_features gives each row its *own* game's FGA and
+        # minutes shares. As features those are the outcome (a player's share
+        # of team minutes in the game being predicted), so lag them one game:
+        # the share in the player's previous game, known before tipoff.
+        for col in ("fga_share", "min_share"):
+            df[col] = df.groupby("player_id")[col].shift(1)
     else:
         df["fga_share"] = 0.0
         df["min_share"] = 0.0
@@ -223,99 +232,30 @@ def _lookup_opponent_defense(
     market: str,
     as_of_date: str | None = None,
 ) -> pd.DataFrame:
-    """Merge opponent defensive ratings and pace into the feature DataFrame.
+    """Attach point-in-time opponent defense and pace to each row.
+
+    Each row reads the latest snapshot of its opponent dated strictly before
+    the row's own game_date (see utils/nba_defense.py), so training rows and
+    the prediction row use the same rule and neither can see the game itself.
 
     Parameters
     ----------
     df : pd.DataFrame
-        Feature DataFrame with 'opponent' and 'season' columns.
+        Feature DataFrame with 'game_date' and 'opponent' (or 'matchup').
     market : str
         Stat market (pts, reb, ast, fg3m).
     as_of_date : str or None
-        If provided, only use defensive stats with as_of_date <= this date
-        (prevents lookahead bias during training). Use None for prediction
-        (latest available data).
+        Optional extra cap: ignore snapshots dated on or after this date.
     """
     df = df.copy()
     def_col = _MARKET_DEF_COL.get(market, "def_rating")
-
-    # Load defensive stats — filtered by as_of_date to prevent lookahead bias
-    if as_of_date is not None:
-        def_stats = read_dataframe(
-            f"SELECT team_abbreviation, season, {def_col}, def_rating, opp_pace "
-            "FROM nba_team_defensive_stats "
-            "WHERE as_of_date <= ? "
-            "ORDER BY team_abbreviation, season, as_of_date DESC",
-            [as_of_date],
-        )
-    else:
-        def_stats = read_dataframe(
-            f"SELECT team_abbreviation, season, {def_col}, def_rating, opp_pace "
-            "FROM nba_team_defensive_stats "
-            "ORDER BY team_abbreviation, season, as_of_date DESC"
-        )
-
-    if def_stats.empty:
-        df["opp_def_rating_normalized"] = 0.0
-        df["opp_pace_normalized"] = 0.0
-        return df
-
-    # Keep most recent per team+season (already sorted DESC above)
-    def_stats = def_stats.drop_duplicates(subset=["team_abbreviation", "season"], keep="first")
-
-    # Z-score normalize the defensive column
-    col_vals = def_stats[def_col].dropna()
-    if len(col_vals) > 1:
-        mean_val = float(col_vals.mean())
-        std_val = float(col_vals.std())
-        if std_val > 0:
-            def_stats = def_stats.copy()
-            def_stats["opp_def_norm"] = (def_stats[def_col] - mean_val) / std_val
-        else:
-            def_stats = def_stats.copy()
-            def_stats["opp_def_norm"] = 0.0
-    else:
-        def_stats = def_stats.copy()
-        def_stats["opp_def_norm"] = 0.0
-
-    # Z-score normalize opp_pace
-    pace_vals = (
-        def_stats["opp_pace"].dropna()
-        if "opp_pace" in def_stats.columns
-        else pd.Series([], dtype=float)
-    )
-    if len(pace_vals) > 1:
-        pace_mean = float(pace_vals.mean())
-        pace_std = float(pace_vals.std())
-        if pace_std > 0:
-            def_stats["opp_pace_norm"] = (def_stats["opp_pace"] - pace_mean) / pace_std
-        else:
-            def_stats["opp_pace_norm"] = 0.0
-    else:
-        def_stats["opp_pace_norm"] = 0.0
-
-    # Ensure opponent column exists
     if "opponent" not in df.columns:
         df["opponent"] = df["matchup"].str.strip().str[-3:]
-
-    merge_df = def_stats[["team_abbreviation", "season", "opp_def_norm", "opp_pace_norm"]].rename(
-        columns={
-            "team_abbreviation": "opponent",
-            "opp_def_norm": "opp_def_rating_normalized",
-            "opp_pace_norm": "opp_pace_normalized",
-        }
+    return attach_point_in_time(
+        df,
+        {def_col: "opp_def_rating_normalized", "opp_pace": "opp_pace_normalized"},
+        before=as_of_date,
     )
-
-    # Merge on opponent + season if season column exists
-    if "season" in df.columns:
-        df = df.merge(merge_df, on=["opponent", "season"], how="left")
-    else:
-        merge_df_no_season = merge_df.drop(columns=["season"]).drop_duplicates(subset=["opponent"])
-        df = df.merge(merge_df_no_season, on=["opponent"], how="left")
-
-    df["opp_def_rating_normalized"] = df["opp_def_rating_normalized"].fillna(0.0)
-    df["opp_pace_normalized"] = df["opp_pace_normalized"].fillna(0.0)
-    return df
 
 
 def _load_best_params(market: str) -> dict | None:
@@ -400,8 +340,24 @@ def _build_model(market: str) -> StackingRegressor:
 # ---------------------------------------------------------------------------
 
 
-def train(market: str) -> None:
-    """Train a GBR model for the given market and save to disk."""
+def load_training_logs(select_cols: str, market: str, cutoff_date: str | None) -> pd.DataFrame:
+    """Game logs for training, strictly before *cutoff_date* when given."""
+    sql = f"SELECT {select_cols} FROM nba_player_game_logs WHERE {market} IS NOT NULL"
+    params: list[Any] = []
+    if cutoff_date is not None:
+        sql += " AND game_date < ?"
+        params.append(cutoff_date)
+    sql += " ORDER BY player_id, game_date"
+    return read_dataframe(sql, params)
+
+
+def train(market: str, cutoff_date: str | None = None) -> None:
+    """Train the model for *market* and save it to disk.
+
+    cutoff_date : str or None
+        Train only on games strictly before this date (YYYY-MM-DD). A run for
+        date D must pass D, or the model fits on D's own box scores.
+    """
     if market not in VALID_MARKETS:
         raise ValueError(f"Unknown market '{market}'. Valid: {VALID_MARKETS}")
 
@@ -416,11 +372,8 @@ def train(market: str) -> None:
     extra_cols = ", ".join(c for c in stats_needed if c not in {"min", "fga"})
     select_cols = f"{base_cols}, {extra_cols}" if extra_cols else base_cols
 
-    log.info("[%s] Loading game logs for training …", market)
-    df = read_dataframe(
-        f"SELECT {select_cols} FROM nba_player_game_logs "
-        f"WHERE {market} IS NOT NULL ORDER BY player_id, game_date"
-    )
+    log.info("[%s] Loading game logs for training (before %s) …", market, cutoff_date or "all")
+    df = load_training_logs(select_cols, market, cutoff_date)
 
     if df.empty:
         log.error("[%s] No data found in nba_player_game_logs. Run ingest first.", market)
@@ -429,16 +382,10 @@ def train(market: str) -> None:
     log.info("[%s] Engineering features on %d rows …", market, len(df))
     df = _engineer_features(df, market)
 
-    # Apply defense lookup per-row with as_of_date to prevent lookahead bias
-    # We vectorize by computing defense stats once per unique game_date present in data
-    unique_dates = sorted(df["game_date"].astype(str).unique())
-    date_def_cache: dict[str, pd.DataFrame] = {}
-    for udate in unique_dates:
-        date_def_cache[udate] = _lookup_opponent_defense(
-            df[df["game_date"].astype(str) == udate], market, as_of_date=udate
-        )
-    df = pd.concat(list(date_def_cache.values()), ignore_index=True)
-    df = df.sort_values(["player_id", "game_date"]).reset_index(drop=True)
+    trained_through = pd.to_datetime(df["game_date"]).max().strftime("%Y-%m-%d")
+
+    # Point-in-time per row: each game reads only snapshots dated before it.
+    df = _lookup_opponent_defense(df, market)
 
     df = df.dropna(subset=feature_cols + [market])
 
@@ -480,7 +427,8 @@ def train(market: str) -> None:
     log.info("[%s] Training MAE: %.3f (full training set)", market, train_mae)
 
     joblib.dump(model, model_path)
-    log.info("[%s] Model saved to %s", market, model_path)
+    write_model_meta(model_path, trained_through, cutoff_date)
+    log.info("[%s] Model saved to %s (trained through %s)", market, model_path, trained_through)
 
 
 # ---------------------------------------------------------------------------
@@ -516,73 +464,55 @@ def _get_todays_games() -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-def _get_games_for_date(game_date: str) -> list[dict[str, Any]]:
-    """Return games for a specific date from historical game logs."""
-    df = read_dataframe(
-        "SELECT DISTINCT game_id, game_date, "
-        "       CASE WHEN matchup LIKE '%vs.%' THEN team_abbreviation END AS home_team, "
-        "       CASE WHEN matchup LIKE '%@%' THEN team_abbreviation END AS away_team "
-        "FROM nba_player_game_logs WHERE game_date = ?",
-        [game_date],
-    )
-    if df.empty:
-        return []
-    # Pivot: each game_id has a home row and an away row
-    games: dict[str, dict[str, str]] = {}
-    for _, row in df.iterrows():
-        gid = str(row["game_id"])
-        if gid not in games:
-            games[gid] = {"game_id": gid, "game_date": game_date, "home_team": "", "away_team": ""}
-        if row["home_team"] and str(row["home_team"]) != "None":
-            games[gid]["home_team"] = str(row["home_team"])
-        if row["away_team"] and str(row["away_team"]) != "None":
-            games[gid]["away_team"] = str(row["away_team"])
-    return [g for g in games.values() if g["home_team"] and g["away_team"]]
+def _load_minutes_predictions(
+    game_date: str,
+    slate_players: pd.DataFrame | None = None,
+) -> dict[str, dict[str, float]]:
+    """Return a {player_id: {predicted_minutes, minutes_sigma}} lookup for *game_date*.
 
-
-def _load_minutes_predictions(game_date: str) -> dict[str, dict[str, float]]:
-    """Load or train MinutesModel and return a {player_id: {predicted_minutes, minutes_sigma}} lookup.
-
-    player_id keys are strings (as returned by MinutesModel.predict()).
-    Falls back to an empty dict if the model or data is unavailable.
+    Uses the saved MinutesModel unless it was trained on games on or after
+    *game_date*; then (or when none is saved) a model is trained in memory on
+    games strictly before *game_date*. player_id keys are strings. Falls back
+    to an empty dict if the model or data is unavailable.
     """
+    import os
+
     try:
         from models.nba.minutes_model import MinutesModel
     except ImportError as exc:
         log.warning("[minutes] MinutesModel unavailable: %s", exc)
         return {}
 
+    db_path = os.environ.get("SQLITE_DB_PATH", str(MODEL_DIR.parent.parent / "nfl_data.db"))
     minutes_model_path = MODEL_DIR / "minutes_model.joblib"
     mm = MinutesModel()
-    if minutes_model_path.exists():
+    loaded = False
+    if minutes_model_path.exists() and not model_saw_target_date(minutes_model_path, game_date):
         try:
             mm.load(str(minutes_model_path))
+            loaded = True
             log.info("[minutes] Loaded pre-trained minutes model from %s", minutes_model_path)
         except Exception as exc:
-            log.warning("[minutes] Could not load saved minutes model (%s); will train fresh.", exc)
-            mm.train(str(MODEL_DIR.parent.parent / "nfl_data.db"))
-            mm.save(str(minutes_model_path))
-    else:
-        import os
-
-        db_path = os.environ.get("SQLITE_DB_PATH", str(MODEL_DIR.parent.parent / "nfl_data.db"))
-        log.info("[minutes] No saved model found; training MinutesModel …")
-        result = mm.train(db_path)
+            log.warning("[minutes] Could not load saved minutes model (%s); training fresh.", exc)
+    if not loaded:
+        log.info("[minutes] Training MinutesModel on games before %s …", game_date)
+        result = mm.train(db_path, cutoff_date=game_date)
         log.info(
             "[minutes] MinutesModel trained: cv_mae=%.3f n_samples=%d",
             result["cv_mae"],
             result["n_samples"],
         )
-        try:
-            mm.save(str(minutes_model_path))
-        except Exception as exc:
-            log.warning("[minutes] Could not save minutes model: %s", exc)
+        if not minutes_model_path.exists() and mm.is_trained:
+            try:
+                mm.save(str(minutes_model_path))
+            except Exception as exc:
+                log.warning("[minutes] Could not save minutes model: %s", exc)
 
-    import os
-
-    db_path = os.environ.get("SQLITE_DB_PATH", str(MODEL_DIR.parent.parent / "nfl_data.db"))
+    players = None
+    if slate_players is not None:
+        players = slate_players.to_dict("records")
     try:
-        predictions = mm.predict(db_path, target_date=game_date)
+        predictions = mm.predict(db_path, target_date=game_date, players=players)
     except Exception as exc:
         log.warning("[minutes] MinutesModel.predict() failed: %s", exc)
         return {}
@@ -596,8 +526,72 @@ def _load_minutes_predictions(game_date: str) -> dict[str, dict[str, float]]:
     }
 
 
-def predict(market: str, game_date: str | None = None, _minutes_lookup: dict | None = None) -> None:
-    """Generate projections for the given market. Uses today if game_date is None.
+def resolve_slate(game_date: str | None) -> tuple[str | None, list[dict[str, Any]]]:
+    """Return (target_date, games) without reading the target date's box scores."""
+    if game_date:
+        return game_date, get_slate(game_date)
+    games = _get_todays_games()
+    if not games:
+        return None, []
+    return str(games[0]["game_date"])[:10], games
+
+
+def build_slate_features(
+    market: str,
+    target_date: str,
+    games: list[dict[str, Any]],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Feature rows for every rostered slate player on *target_date*.
+
+    Returns (target_rows, history). History holds only games strictly before
+    *target_date*; each target row is a synthetic stat-less row appended to
+    that history, so its rolling windows end with the player's latest game and
+    its rest / home / opponent features describe the target game.
+    """
+    stats_needed = _MARKET_STATS[market]
+    base_cols = (
+        "player_id, player_name, team_abbreviation, season, game_id, game_date, matchup, min, fga"
+    )
+    extra_cols = ", ".join(c for c in stats_needed if c not in {"min", "fga"})
+    select_cols = f"{base_cols}, {extra_cols}" if extra_cols else base_cols
+
+    history = read_dataframe(
+        f"SELECT {select_cols} FROM nba_player_game_logs "
+        f"WHERE game_date < ? ORDER BY player_id, game_date",
+        [target_date],
+    )
+    if history.empty:
+        return pd.DataFrame(), history
+
+    slate_players = load_slate_players(target_date, games)
+    # The roster includes players a pregame report has already ruled out.
+    out_ids = pregame_out_player_ids(target_date)
+    if out_ids:
+        slate_players = slate_players[~slate_players["player_id"].isin(out_ids)]
+    game_counts = history.groupby("player_id").size()
+    slate_players = slate_players[
+        slate_players["player_id"].map(game_counts).fillna(0) >= MIN_GAMES_FOR_PREDICTION
+    ]
+    if slate_players.empty:
+        return pd.DataFrame(), history
+
+    combined = append_target_rows(history, slate_players, target_date)
+    feats = _engineer_features(combined, market)
+    feats = _lookup_opponent_defense(feats, market)
+    target_rows = feats[feats["_is_target"].astype(bool)].copy().reset_index(drop=True)
+    return target_rows, history
+
+
+def predict(
+    market: str,
+    game_date: str | None = None,
+    _minutes_lookup: dict | None = None,
+) -> int:
+    """Generate projections for *market* on *game_date* (today's scoreboard if None).
+
+    Works before tipoff: the slate comes from the schedule and rosters, and
+    every input is dated strictly before the target date. Refuses to run with a
+    saved model that was trained on the target date or later.
 
     Parameters
     ----------
@@ -610,6 +604,8 @@ def predict(market: str, game_date: str | None = None, _minutes_lookup: dict | N
         If None, the MinutesModel is loaded/trained automatically.
         Pass an existing dict when calling predict() for multiple markets to
         avoid reloading the MinutesModel on every call.
+
+    Returns the number of projections written.
     """
     if market not in VALID_MARKETS:
         raise ValueError(f"Unknown market '{market}'. Valid: {VALID_MARKETS}")
@@ -622,25 +618,54 @@ def predict(market: str, game_date: str | None = None, _minutes_lookup: dict | N
             model_path,
             market,
         )
-        return
+        return 0
+
+    today, games = resolve_slate(game_date)
+    if not games or today is None:
+        log.info("[%s] No games for %s. Nothing to project.", market, game_date or "today")
+        return 0
+
+    saw_target = model_saw_target_date(model_path, today)
+    if saw_target:
+        log.error(
+            "[%s] Saved model was trained on games on or after %s; its projections for that "
+            "date would include the outcome. Retrain with --train --date %s.",
+            market,
+            today,
+            today,
+        )
+        return 0
+    if saw_target is None:
+        log.warning(
+            "[%s] Saved model has no training metadata; cannot verify it excludes %s.",
+            market,
+            today,
+        )
 
     model = joblib.load(model_path)
     feature_cols = get_feature_cols(market)
-
-    if game_date:
-        games = _get_games_for_date(game_date)
-    else:
-        games = _get_todays_games()
-    if not games:
-        log.info("[%s] No games for %s. Nothing to project.", market, game_date or "today")
-        return
-
-    today = games[0]["game_date"]
     log.info("[%s] Generating projections for %s (%d games) …", market, today, len(games))
+
+    players_today, df_all = build_slate_features(market, today, games)
+    if df_all.empty:
+        log.error("[%s] No historical game logs found. Run ingest first.", market)
+        return 0
+    if players_today.empty:
+        log.info("[%s] No rostered players with enough history for %s's teams.", market, today)
+        return 0
+
+    log.info("[%s] Projecting %d players …", market, len(players_today))
 
     # Load minutes predictions once (caller may pass a pre-built lookup for multi-market runs)
     minutes_lookup = (
-        _minutes_lookup if _minutes_lookup is not None else _load_minutes_predictions(today)
+        _minutes_lookup
+        if _minutes_lookup is not None
+        else _load_minutes_predictions(
+            today,
+            players_today[
+                ["player_id", "team_abbreviation", "opponent", "home_game", "game_id"]
+            ].rename(columns={"team_abbreviation": "team"}),
+        )
     )
 
     # Build team -> game context mapping
@@ -648,83 +673,6 @@ def predict(market: str, game_date: str | None = None, _minutes_lookup: dict | N
     for g in games:
         team_game[g["home_team"]] = {**g, "home_game": 1}
         team_game[g["away_team"]] = {**g, "home_game": 0}
-
-    # All stat cols needed for feature engineering for this market (always include fga for usage)
-    stats_needed = _MARKET_STATS[market]
-    base_cols = (
-        "player_id, player_name, team_abbreviation, season, game_id, game_date, matchup, min, fga"
-    )
-    extra_cols = ", ".join(c for c in stats_needed if c not in {"min", "fga"})
-    select_cols = f"{base_cols}, {extra_cols}" if extra_cols else base_cols
-
-    df_all = read_dataframe(
-        f"SELECT {select_cols} FROM nba_player_game_logs "
-        f"WHERE game_date < ? ORDER BY player_id, game_date",
-        [today],
-    )
-
-    if df_all.empty:
-        log.error("[%s] No historical game logs found. Run ingest first.", market)
-        return
-
-    df_all = _engineer_features(df_all, market)
-    df_all = _lookup_opponent_defense(df_all, market)
-
-    # For each player, grab their latest row (most recent rolling features)
-    latest = df_all.sort_values("game_date").groupby("player_id").last().reset_index()
-
-    playing_teams = set(team_game.keys())
-    players_today = latest[latest["team_abbreviation"].isin(playing_teams)].copy()
-
-    if players_today.empty:
-        log.info("[%s] No players matched today's teams. Check team abbreviations.", market)
-        return
-
-    # Filter to players with enough game history
-    game_counts = df_all.groupby("player_id").size().rename("game_count")
-    players_today = players_today.join(game_counts, on="player_id")
-    players_today = players_today[players_today["game_count"] >= MIN_GAMES_FOR_PREDICTION].copy()
-
-    log.info("[%s] Projecting %d players …", market, len(players_today))
-
-    # Override home_game context for today's matchup
-    players_today["home_game"] = players_today["team_abbreviation"].map(
-        lambda t: team_game.get(t, {}).get("home_game", 0)
-    )
-
-    def _get_opponent(team: str) -> str:
-        g = team_game.get(team, {})
-        return g["away_team"] if team == g.get("home_team") else g.get("home_team", "UNK")
-
-    players_today["opponent"] = players_today["team_abbreviation"].map(_get_opponent)
-    players_today = _lookup_opponent_defense(players_today, market)
-
-    # Opponent rest: compute days since each opponent team last played
-    # using the historical game logs (game_date < today).
-    opp_last_game = (
-        df_all.groupby("team_abbreviation")["game_date"]
-        .max()
-        .reset_index()
-        .rename(columns={"team_abbreviation": "opponent", "game_date": "opp_last_game_date"})
-    )
-    today_dt = pd.to_datetime(today)
-    opp_last_game["opp_days_rest"] = (
-        (today_dt - opp_last_game["opp_last_game_date"]).dt.days.fillna(3).clip(upper=7)
-    )
-    opp_last_game["opp_b2b"] = (opp_last_game["opp_days_rest"] <= 1).astype(int)
-    players_today = players_today.merge(
-        opp_last_game[["opponent", "opp_days_rest", "opp_b2b"]],
-        on="opponent",
-        how="left",
-    )
-    if "opp_days_rest" not in players_today.columns:
-        players_today["opp_days_rest"] = 3.0
-    else:
-        players_today["opp_days_rest"] = players_today["opp_days_rest"].fillna(3.0)
-    if "opp_b2b" not in players_today.columns:
-        players_today["opp_b2b"] = 0
-    else:
-        players_today["opp_b2b"] = players_today["opp_b2b"].fillna(0).astype(int)
 
     X = players_today[feature_cols].fillna(0).values
     preds = model.predict(X)
@@ -744,12 +692,12 @@ def predict(market: str, game_date: str | None = None, _minutes_lookup: dict | N
     player_history = df_all.groupby("player_id")[market].apply(list)
 
     is_rate_market = market in {"pts", "reb", "ast"}
+    season_val = season_for_date(today)
 
     rows = []
     for (_, row), rate_or_count in zip(players_today.iterrows(), preds):
         g = team_game.get(row["team_abbreviation"], {})
         pid = int(row["player_id"])
-        season_val = int(row.get("season", date.today().year))
         opponent = str(row.get("opponent", "UNK"))
 
         # Look up minutes prediction for this player (keyed as string)
@@ -835,6 +783,7 @@ def predict(market: str, game_date: str | None = None, _minutes_lookup: dict | N
     """
     executemany(sql, rows)
     log.info("[%s] Wrote %d projections to nba_projections for %s", market, len(rows), today)
+    return len(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -854,7 +803,10 @@ def main() -> None:
     parser.add_argument(
         "--date",
         default=None,
-        help="Game date for predictions (YYYY-MM-DD). Uses live scoreboard if omitted.",
+        help=(
+            "Slate date (YYYY-MM-DD). --predict projects this date; --train uses only games "
+            "before it. Omitted: predict uses the live scoreboard, train uses every game."
+        ),
     )
     args = parser.parse_args()
 
@@ -875,7 +827,7 @@ def main() -> None:
 
     for m in markets:
         if args.train:
-            train(m)
+            train(m, cutoff_date=args.date)
         if args.predict:
             predict(m, game_date=args.date)
 

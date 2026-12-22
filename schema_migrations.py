@@ -842,6 +842,37 @@ class MigrationManager:
             )
             """,
             # ============================================
+            # NBA pregame slate: schedule + roster snapshots
+            # ============================================
+            # The projection slate comes from these tables, never from
+            # nba_player_game_logs for the target date (box scores exist only
+            # after tipoff). game_id is NBA.com's; status is the scoreboard text.
+            """
+            CREATE TABLE IF NOT EXISTS nba_schedule (
+                game_id     TEXT NOT NULL,
+                game_date   TEXT NOT NULL,
+                season      INTEGER NOT NULL,
+                home_team   TEXT NOT NULL,
+                away_team   TEXT NOT NULL,
+                status      TEXT,
+                source      TEXT NOT NULL,
+                fetched_at  TEXT NOT NULL,
+                PRIMARY KEY (game_id)
+            )
+            """,
+            # One snapshot of every team's roster per as_of_date. A pregame run
+            # reads the latest snapshot at or before its target date.
+            """
+            CREATE TABLE IF NOT EXISTS nba_team_rosters (
+                as_of_date        TEXT NOT NULL,
+                team_abbreviation TEXT NOT NULL,
+                player_id         INTEGER NOT NULL,
+                player_name       TEXT NOT NULL,
+                fetched_at        TEXT NOT NULL,
+                PRIMARY KEY (as_of_date, team_abbreviation, player_id)
+            )
+            """,
+            # ============================================
             # NBA Phase 7 — CLV & Agent Performance
             # ============================================
             """
@@ -1164,6 +1195,10 @@ class MigrationManager:
         if table_exists("nba_bet_outcomes", conn=cursor.connection):
             if not column_exists("nba_bet_outcomes", "placed_at_line", conn=cursor.connection):
                 cursor.execute("ALTER TABLE nba_bet_outcomes ADD COLUMN placed_at_line REAL")
+            # The model's pre-calibration win probability for the graded side.
+            # Calibration is fit on this, the same quantity it is applied to.
+            if not column_exists("nba_bet_outcomes", "p_win", conn=cursor.connection):
+                cursor.execute("ALTER TABLE nba_bet_outcomes ADD COLUMN p_win REAL")
 
         # Add passing columns to player_stats_enhanced
         if table_exists("player_stats_enhanced", conn=cursor.connection):
@@ -1624,6 +1659,7 @@ class MigrationManager:
                 ),
                 ("bet_outcomes", "idx_bet_outcomes_week", "season, week"),
                 ("weekly_performance", "idx_weekly_performance_lookup", "season, week"),
+                ("nba_schedule", "idx_nba_schedule_date", "game_date"),
             ):
                 # Existence is keyed on index name, so an index whose column set
                 # was widened later would otherwise keep its stale definition
@@ -1802,6 +1838,9 @@ class MigrationManager:
         )
         cursor.execute(
             "CREATE INDEX IF NOT EXISTS idx_nba_injuries_player ON nba_injuries(player_id, game_date)"
+        )
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_nba_schedule_date ON nba_schedule(game_date)"
         )
         # Phase 7: nba_clv indexes
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_nba_clv_date ON nba_clv(game_date)")

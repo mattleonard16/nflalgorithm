@@ -242,8 +242,8 @@ their own targets.
 
 ```bash
 make ingest-nba       # 2024 + 2025 seasons
-make nba-train        # 4 markets
-make nba-predict      # today's projections
+make nba-train        # 4 markets, on games before NBA_DATE (default today)
+make nba-predict      # NBA_DATE's slate from the schedule; works pregame
 make nba-full         # ingest, predict, odds, value ranking
 make nba-run          # daily production pipeline
 make nba-tune         # Optuna search per market

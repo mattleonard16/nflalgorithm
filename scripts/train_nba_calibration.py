@@ -16,8 +16,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from utils.db import executemany, read_dataframe
-from utils.nba_calibration import NBACalibrator
+from utils.db import executemany
+from utils.nba_calibration import NBACalibrator, holdout_cutoff, load_calibration_outcomes
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,37 +31,25 @@ OUTPUT_PATH = MODEL_DIR / "calibration.joblib"
 MIN_SAMPLES = 50
 
 
-def _compute_brier_score(calibrator: NBACalibrator, market: str) -> float | None:
-    """Compute Brier score for a calibrated market using leave-one-out estimate.
+HOLDOUT_FRAC = 0.2
 
-    Brier score = mean((p_calibrated - y)^2), lower is better.
-    Returns None if insufficient data.
+
+def _holdout_brier(market: str, cutoff: str | None) -> dict:
+    """Out-of-time Brier for *market*: fit before *cutoff*, score from it on.
+
+    Returns {"raw", "calibrated", "n"}; scores are None when there is no
+    holdout window or the earlier window is too small to fit a calibrator.
     """
-    outcomes = read_dataframe(
-        "SELECT result, edge_at_placement FROM nba_bet_outcomes "
-        "WHERE result IS NOT NULL AND market = ?",
-        (market,),
-    )
-    if outcomes.empty:
-        return None
-
-    from utils.nba_calibration import _compute_p_win_from_row
-
-    p_raw_list = [_compute_p_win_from_row(row) for _, row in outcomes.iterrows()]
-    valid_pairs = [
-        (p, (row["result"].lower() == "win"))
-        for p, (_, row) in zip(p_raw_list, outcomes.iterrows())
-        if p is not None
-    ]
-
-    if len(valid_pairs) < MIN_SAMPLES:
-        return None
-
-    brier = sum(
-        (calibrator.calibrate(p, market) - float(y)) ** 2
-        for p, y in valid_pairs
-    ) / len(valid_pairs)
-    return round(brier, 6)
+    empty = {"raw": None, "calibrated": None, "n": 0}
+    if cutoff is None:
+        return empty
+    early = NBACalibrator()
+    counts = early.fit(min_samples=MIN_SAMPLES, before_date=cutoff)
+    if market not in counts:
+        return empty
+    raw, n = early.brier_score(market, from_date=cutoff, calibrated=False)
+    calibrated, _ = early.brier_score(market, from_date=cutoff, calibrated=True)
+    return {"raw": raw, "calibrated": calibrated, "n": n}
 
 
 def _save_training_metadata(
@@ -99,16 +87,23 @@ def main() -> None:
 
     trained_at = datetime.now(timezone.utc).isoformat()
 
+    # The saved calibrator is fit on every outcome; its quality is measured on
+    # the latest dates by a second calibrator fit only on earlier ones.
+    cutoff = holdout_cutoff(load_calibration_outcomes()["game_date"], HOLDOUT_FRAC)
+    logger.info("Holdout: outcomes on or after %s", cutoff or "N/A (fewer than 2 dates)")
+
     for market, n_samples in sample_counts.items():
-        brier = _compute_brier_score(calibrator, market)
-        brier_str = f"{brier:.4f}" if brier is not None else "N/A"
+        holdout = _holdout_brier(market, cutoff)
+        fmt = lambda v: f"{v:.4f}" if v is not None else "N/A"  # noqa: E731
         logger.info(
-            "  %s: n_samples=%d  brier_score=%s",
+            "  %s: n_samples=%d  holdout n=%d brier raw=%s calibrated=%s",
             market,
             n_samples,
-            brier_str,
+            holdout["n"],
+            fmt(holdout["raw"]),
+            fmt(holdout["calibrated"]),
         )
-        _save_training_metadata(trained_at, market, n_samples, brier)
+        _save_training_metadata(trained_at, market, n_samples, holdout["calibrated"])
 
     calibrator.save(str(OUTPUT_PATH))
     logger.info("Calibration model saved to %s", OUTPUT_PATH)
