@@ -5,7 +5,7 @@ import Link from "next/link";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { CheckCircle2, XCircle, MinusCircle } from "lucide-react";
-import { cn, normaliseResult, sideLabel } from "@/lib/utils";
+import { cn, normaliseResult, sideLabel, marketName } from "@/lib/utils";
 import {
   getPerformance,
   getOutcomes,
@@ -379,8 +379,8 @@ function UserBetsTable({ bets, showResult }: { bets: UserBet[]; showResult: bool
                 <td className="px-4 py-3 font-mono text-xs text-slate-500">{dateStr}</td>
                 <td className="px-4 py-3 font-medium text-slate-200">{bet.player_name ?? bet.player_id}</td>
                 <td className="px-4 py-3">
-                  <span className="text-xs font-mono text-slate-300 bg-slate-800 px-2 py-0.5 rounded uppercase">
-                    {bet.market}
+                  <span className="text-xs font-mono text-slate-300 bg-slate-800 px-2 py-0.5 rounded whitespace-nowrap">
+                    {marketName(bet.market)}
                   </span>
                 </td>
                 <td className="px-4 py-3 text-xs text-slate-500">{bet.sportsbook}</td>
@@ -726,8 +726,8 @@ function GradedOutcomesTable({ outcomes }: { outcomes: BetOutcome[] }) {
                 <td className="px-4 py-3"><ResultIcon result={norm} /></td>
                 <td className="px-4 py-3 font-medium text-slate-200">{bet.player_name ?? "—"}</td>
                 <td className="px-4 py-3">
-                  <span className="text-xs font-mono text-slate-300 bg-slate-800 px-2 py-0.5 rounded uppercase">
-                    {bet.market}
+                  <span className="text-xs font-mono text-slate-300 bg-slate-800 px-2 py-0.5 rounded whitespace-nowrap">
+                    {marketName(bet.market)}
                   </span>
                 </td>
                 <td className="px-4 py-3 text-right font-mono text-slate-300">{sideLabel(bet.side)} {bet.line}</td>
@@ -779,8 +779,8 @@ function NbaOutcomesTable({ outcomes }: { outcomes: NbaBetOutcome[] }) {
                 <td className="px-4 py-3"><ResultIcon result={norm} /></td>
                 <td className="px-4 py-3 font-medium text-slate-200">{bet.player_name ?? "—"}</td>
                 <td className="px-4 py-3">
-                  <span className="text-xs font-mono text-blue-400 bg-blue-500/10 px-2 py-0.5 rounded uppercase">
-                    {bet.market}
+                  <span className="text-xs font-mono text-blue-400 bg-blue-500/10 px-2 py-0.5 rounded whitespace-nowrap">
+                    {marketName(bet.market)}
                   </span>
                 </td>
                 <td className="px-4 py-3 text-right font-mono text-slate-300">{sideLabel(bet.side)} {bet.line}</td>
@@ -813,7 +813,7 @@ export default function BetsPage() {
   const [tab, setTab] = useState<BetsTab>("card");
 
   return (
-    <div className="p-6 space-y-6">
+    <div className="space-y-6 sm:p-6">
       {/* Header */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
@@ -851,7 +851,7 @@ export default function BetsPage() {
         onValueChange={(value) => setTab(value as BetsTab)}
         className="space-y-6"
       >
-        <TabsList className="bg-slate-900/60 border border-slate-800/50 p-1 h-auto">
+        <TabsList className="max-w-full justify-start overflow-x-auto bg-slate-900/60 border border-slate-800/50 p-1 h-auto">
           <TabsTrigger
             value="card"
             className="text-xs data-[state=active]:bg-slate-700 data-[state=active]:text-slate-100 text-slate-500 px-4 py-1.5"
