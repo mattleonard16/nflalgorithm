@@ -194,6 +194,8 @@ export interface ValueBetsResponse {
   week: number;
   total_count: number;
   filtered_count: number;
+  /** Model behind the week's projections; null when none are stored. */
+  model_version?: string | null;
   bets: ValueBet[];
 }
 

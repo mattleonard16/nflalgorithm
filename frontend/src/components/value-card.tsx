@@ -66,6 +66,7 @@ import {
   Info,
   PlusCircle,
 } from "lucide-react";
+import { marketName } from "@/lib/utils";
 
 /* ─── Tier accents ───
  * One neutral ramp; gold is reserved for Premium. Tier identity comes from
@@ -308,7 +309,7 @@ function BetsTable({ bets, tier, season, week }: { bets: ValueBet[]; tier: strin
                   {bet.team}
                 </TableCell>
                 <TableCell className="text-slate-400 text-[13px] capitalize">
-                  {bet.market?.replace(/_/g, " ")}
+                  {marketName(bet.market)}
                 </TableCell>
                 <TableCell className="text-slate-500 text-[12px]">
                   {bet.sportsbook}
@@ -363,6 +364,7 @@ export function ValueCard() {
   const { user } = useAuth();
   const [meta, setMeta] = useState<MetaResponse | null>(null);
   const [bets, setBets] = useState<ValueBet[]>([]);
+  const [modelVersion, setModelVersion] = useState<string | null>(null);
   const [performance, setPerformance] = useState<PerformanceResponse | null>(
     null
   );
@@ -436,7 +438,10 @@ export function ValueCard() {
           if (run.status === "completed" && currentFilters) {
             const betsData = await getValueBets(currentFilters, false);
             // Filters may have moved again while this request was in flight.
-            if (filtersRef.current === currentFilters) setBets(betsData.bets);
+            if (filtersRef.current === currentFilters) {
+              setBets(betsData.bets);
+              setModelVersion(betsData.model_version ?? null);
+            }
           }
         }
       } catch {
@@ -490,6 +495,7 @@ export function ValueCard() {
         const betsData = await getValueBets(activeFilters, false);
         if (cancelled) return;
         setBets(betsData.bets);
+        setModelVersion(betsData.model_version ?? null);
       } catch (err) {
         if (!cancelled) {
           setError(err instanceof Error ? err.message : "Failed to load data");
@@ -620,14 +626,16 @@ export function ValueCard() {
             )}
           </p>
         </div>
-        <div className="text-right">
-          <p className="text-[10px] text-slate-600 uppercase tracking-wider mb-0.5">
-            Model Version
-          </p>
-          <p className="text-xs text-slate-400 font-[family-name:var(--font-jetbrains)]">
-            v2.1-rc4
-          </p>
-        </div>
+        {modelVersion && (
+          <div className="text-right">
+            <p className="text-[10px] text-slate-600 uppercase tracking-wider mb-0.5">
+              Model Version
+            </p>
+            <p className="text-xs text-slate-400 font-[family-name:var(--font-jetbrains)]">
+              {modelVersion}
+            </p>
+          </div>
+        )}
       </div>
 
       {/* Error state */}
@@ -974,7 +982,7 @@ export function ValueCard() {
         </div>
       ) : !filters ? null : (
         <Tabs defaultValue="all" className="space-y-4">
-          <TabsList className="bg-[#111827]/80 border border-slate-800/60 p-0.5 h-auto">
+          <TabsList className="max-w-full justify-start overflow-x-auto bg-[#111827]/80 border border-slate-800/60 p-0.5 h-auto">
             <TabsTrigger
               value="all"
               className="text-[12px] data-[state=active]:bg-slate-800 data-[state=active]:text-slate-100 text-slate-500 px-3 py-1.5 rounded-md"

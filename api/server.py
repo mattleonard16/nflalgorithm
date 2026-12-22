@@ -82,6 +82,7 @@ class ValueBetsResponse(BaseModel):
     filtered_count: Optional[int] = None
     season: Optional[int] = None
     week: Optional[int] = None
+    model_version: Optional[str] = None
     filters: Dict[str, Any]
 
 
@@ -251,6 +252,16 @@ async def get_meta():
         raise HTTPException(status_code=500, detail="Metadata unavailable")
 
 
+def _model_version(season: int, week: int) -> Optional[str]:
+    """The model behind the week's projections, so a baseline card is labelled as one."""
+    row = fetchone(
+        "SELECT model_version FROM weekly_projections WHERE season = ? AND week = ? "
+        "GROUP BY model_version ORDER BY COUNT(*) DESC LIMIT 1",
+        params=(season, week),
+    )
+    return str(row[0]) if row else None
+
+
 @app.get("/api/value-bets", response_model=ValueBetsResponse)
 async def get_value_bets(
     season: int = Query(..., description="NFL season year"),
@@ -384,6 +395,7 @@ async def get_value_bets(
             "filtered_count": len(bets),
             "season": season,
             "week": week,
+            "model_version": _model_version(season, week),
             "filters": {
                 "season": season,
                 "week": week,
