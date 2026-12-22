@@ -19,7 +19,7 @@ import pandas as pd
 
 from config import config
 from utils.clv import resolve_closing_lines
-from utils.db import read_dataframe, write_dataframe
+from utils.db import executemany, get_connection, read_dataframe
 from utils.live_odds import kickoffs_from_games
 from utils.nfl_markets import DATABASE_STAT_COLUMNS, melt_actuals
 from utils.odds_quality import describe_excluded, filter_gradeable_odds
@@ -347,7 +347,7 @@ def build_report(
 
 
 def persist_results(df: pd.DataFrame) -> int:
-    """Write per-row accuracy records to line_accuracy_history table."""
+    """Replace the seasons in ``df`` in line_accuracy_history and keep the rest."""
     if df.empty:
         return 0
 
@@ -367,8 +367,21 @@ def persist_results(df: pd.DataFrame) -> int:
     persist_df["is_over_hit"] = (persist_df["actual"] > persist_df["line"]).astype(int)
     persist_df["computed_at"] = datetime.now(timezone.utc).isoformat()
 
+    persist_df = persist_df.drop_duplicates(_LINE_KEY, keep="last")
+
+    columns = list(persist_df.columns)
+    rows = persist_df.astype(object).where(persist_df.notna(), None).values.tolist()
+    seasons = [(int(season),) for season in persist_df["season"].unique()]
     try:
-        write_dataframe(persist_df, "line_accuracy_history", if_exists="replace")
+        with get_connection() as conn:
+            executemany("DELETE FROM line_accuracy_history WHERE season = ?", seasons, conn=conn)
+            executemany(
+                f"INSERT INTO line_accuracy_history ({', '.join(columns)}) "
+                f"VALUES ({', '.join('?' for _ in columns)})",
+                rows,
+                conn=conn,
+            )
+            conn.commit()
         logger.info("Persisted %d records to line_accuracy_history", len(persist_df))
         return len(persist_df)
     except Exception as e:
@@ -429,11 +442,8 @@ def print_report(report: Dict) -> None:
     print("=" * 60 + "\n")
 
 
-def main() -> None:
-    args = parse_args()
-    seasons = [int(s.strip()) for s in args.seasons.split(",")]
-    logger.info("Backfilling line accuracy for seasons: %s", seasons)
-
+def build_season_accuracy(seasons: List[int]) -> pd.DataFrame:
+    """Join each season's lines, results, and projections, one row per quote."""
     closing = load_closing_lines(seasons)
     opening = load_opening_lines(seasons)
     actuals = load_actual_stats(seasons)
@@ -447,7 +457,15 @@ def main() -> None:
         len(projections),
     )
 
-    dataset = build_accuracy_dataset(closing, opening, actuals, projections)
+    return build_accuracy_dataset(closing, opening, actuals, projections)
+
+
+def main() -> None:
+    args = parse_args()
+    seasons = [int(s.strip()) for s in args.seasons.split(",")]
+    logger.info("Backfilling line accuracy for seasons: %s", seasons)
+
+    dataset = build_season_accuracy(seasons)
     if dataset.empty:
         logger.warning("No matched records found. Ensure odds and stats tables are populated.")
         return

@@ -27,6 +27,8 @@ REFRESH_HISTORY ?= 0
 THROUGH_WEEK ?= 18
 MIGRATION_BACKUP_DIR ?= migration_backup
 
+comma := ,
+
 # Guard used by weekly targets — fails loud if SEASON or WEEK is empty.
 define require_season_week
 	@if [ -z "$(SEASON)" ] || [ -z "$(WEEK)" ]; then \
@@ -397,6 +399,7 @@ week-grade:
 	$(call require_season_week)
 	@echo "📊 Grading bets for season $(SEASON), week $(WEEK)..."
 	$(DB_ENV) $(PYTHON) -m scripts.record_outcomes --season $(SEASON) --week $(WEEK)
+	@$(MAKE) backfill-accuracy ACCURACY_SEASONS=$(SEASON)
 
 # SQLite has no automatic statistics; without ANALYZE the query planner
 # guesses and picks measurably worse plans (benchmarked 62ms -> 20ms on the
@@ -432,9 +435,12 @@ install-week-refresh:
 	launchctl unload $(HOME)/Library/LaunchAgents/com.nflalgorithm.week-refresh.plist 2>/dev/null || true
 	launchctl load $(HOME)/Library/LaunchAgents/com.nflalgorithm.week-refresh.plist
 
+# Fills the Backtest page. week-grade runs it for the graded season; run it
+# alone to rebuild older ones: make backfill-accuracy ACCURACY_SEASONS=2024,2025
+ACCURACY_SEASONS ?= $(if $(SEASON),$(SEASON),2024$(comma)2025)
 backfill-accuracy:
-	@echo "Running historical line accuracy backfill..."
-	$(DB_ENV) $(PYTHON) -m scripts.backfill_line_accuracy --seasons 2024,2025 --persist
+	@echo "Running line accuracy backfill for $(ACCURACY_SEASONS)..."
+	$(DB_ENV) $(PYTHON) -m scripts.backfill_line_accuracy --seasons $(ACCURACY_SEASONS) --persist
 
 # Walk-forward backtest: retrains the weekly model per historical week.
 # Artifacts go to a temp dir and weekly_projections is never written, so

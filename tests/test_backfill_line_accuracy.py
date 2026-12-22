@@ -11,8 +11,15 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+import pandas as pd
+
 from config import config
-from scripts.backfill_line_accuracy import load_closing_lines, load_opening_lines
+from schema_migrations import MigrationManager
+from scripts.backfill_line_accuracy import (
+    load_closing_lines,
+    load_opening_lines,
+    persist_results,
+)
 
 
 @contextmanager
@@ -264,3 +271,23 @@ def test_synthetic_and_unjoinable_snapshots_are_screened_out(tmp_path: Path) -> 
 
     assert closing["sportsbook"].tolist() == ["RealBook"]
     assert opening["sportsbook"].tolist() == ["RealBook"]
+
+
+def test_persisting_one_season_keeps_the_others(tmp_path: Path) -> None:
+    db_path = tmp_path / "persist.db"
+    row = {
+        "week": 1, "player_id": "HOU_cj_stroud", "market": "passing_yards",
+        "sportsbook": "Book", "line": 250.5, "actual": 260.0, "mu": 255.0,
+        "sigma": 40.0, "open_line": 249.5,
+    }
+    with use_database(db_path):
+        MigrationManager(db_path).run()
+        assert persist_results(pd.DataFrame([{**row, "season": 2025}])) == 1
+        assert persist_results(pd.DataFrame([{**row, "season": 2026}])) == 1
+        assert persist_results(pd.DataFrame([{**row, "season": 2026, "actual": 240.0}])) == 1
+
+    with sqlite3.connect(db_path) as conn:
+        stored = conn.execute(
+            "SELECT season, actual FROM line_accuracy_history ORDER BY season"
+        ).fetchall()
+    assert stored == [(2025, 260.0), (2026, 240.0)]
