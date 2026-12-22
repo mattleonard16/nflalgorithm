@@ -1,5 +1,0 @@
-node_modules/
-*.csv
-*.log
-__pycache__/
-.env
