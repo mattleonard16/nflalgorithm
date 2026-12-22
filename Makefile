@@ -1,7 +1,7 @@
 # NFL Algorithm Professional Pipeline Makefile - UV Enhanced
 # Supports both UV and traditional venv for seamless transition
 
-.PHONY: help list-targets install install-uv install-venv runtime-preflight runtime-production-preflight doctor doctor-production doctor-freshness doctor-season doctor-preseason migrate test lint format validate mae-gate optimize dashboard api-preflight api-serve api api-prod-serve api-prod pipeline-worker pipeline-worker-once frontend-install frontend-dev frontend-build fullstack clean report validate-report backfill-accuracy run-agents ingest-nfl ingest-nba nba-train nba-predict nba-odds nba-value nba-risk nba-agents nba-full nba-train-pts nba-train-reb nba-train-ast nba-train-fg3m nba-grade nba-injuries nba-learn nba-report nba-tune nfl-train nfl-tune demo nba-importance nba-drift nba-calibrate nba-backtest week week-update week-predict week-train-predict week-refresh week-materialize week-grade week-lines week-research week-auto week-auto-refresh install-week-refresh db-analyze nfl-backtest nfl-replay production-run health
+.PHONY: help list-targets install install-uv install-venv runtime-preflight runtime-production-preflight doctor doctor-production doctor-freshness doctor-season doctor-preseason migrate test lint format validate mae-gate optimize dashboard api-preflight api-serve api api-prod-serve api-prod pipeline-worker pipeline-worker-once frontend-install frontend-dev frontend-build fullstack clean report validate-report backfill-accuracy run-agents ingest-nfl ingest-nba nba-train nba-predict nba-odds nba-value nba-risk nba-agents nba-full nba-train-pts nba-train-reb nba-train-ast nba-train-fg3m nba-grade nba-injuries nba-learn nba-report nba-tune nfl-train nfl-tune demo demo-up nba-importance nba-drift nba-calibrate nba-backtest week week-update week-predict week-train-predict week-refresh week-materialize week-grade week-lines week-research week-auto week-auto-refresh install-week-refresh db-analyze nfl-backtest nfl-replay production-run health
 
 # Load a Make-compatible local environment file without adding a dotenv dependency.
 ENV_FILE ?= .env
@@ -79,6 +79,10 @@ help:
 	@echo "NFL Algorithm developer commands"
 	@echo "================================"
 	@echo "Environment: $(ENV_TYPE) | Database: $(DB_BACKEND)"
+	@echo ""
+	@echo "Just looking? (fictional data, no keys needed)"
+	@echo "  make demo                Build demo.db, a separate database"
+	@echo "  make demo-up             Open it in the dashboard (:3000)"
 	@echo ""
 	@echo "Setup and diagnostics:"
 	@echo "  make install             Install Python dependencies (UV preferred, venv fallback)"
@@ -660,12 +664,19 @@ nba-backtest:
 	$(DB_ENV) $(PYTHON) scripts/run_nba_backtest.py --start-date $(NBA_DATE) --end-date $(GAME_DATE)
 
 # Demo mode: install, migrate schema, seed synthetic data
+# Fictional players in a database of their own. nfl_data.db is never touched.
+DEMO_DB := demo.db
+DEMO_ENV := DB_BACKEND=sqlite SQLITE_DB_PATH=$(DEMO_DB) DEMO_MODE=true
 demo:
-	@echo "Setting up demo environment..."
-	$(MAKE) install
-	$(DB_ENV) $(PYTHON) -c "from schema_migrations import MigrationManager; MigrationManager('nfl_data.db').run()"
-	$(DB_ENV) $(PYTHON) scripts/seed_demo_data.py
-	@echo "Demo data loaded! Run: make fullstack"
+	@$(MAKE) install
+	@rm -f $(DEMO_DB) $(DEMO_DB)-wal $(DEMO_DB)-shm
+	@$(DEMO_ENV) $(PYTHON) -m scripts.seed_demo_data
+	@echo "Next: make demo-up, then open http://localhost:3000"
+
+demo-up:
+	@test -f $(DEMO_DB) || { echo "No $(DEMO_DB) yet. Run: make demo" >&2; exit 2; }
+	@test -d frontend/node_modules || $(MAKE) frontend-install
+	$(DEMO_ENV) $(PYTHON) -m scripts.run_local_services
 
 # Validation report
 validate-report:
