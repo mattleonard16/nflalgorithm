@@ -264,7 +264,9 @@ class TestMultiMarketModel:
         _seed_game_logs(30)
         from models.nba.stat_model import train, predict
 
-        train(market=market)
+        # Train only on games before the slate date; a model that saw the
+        # slate's own games is refused by predict().
+        train(market=market, cutoff_date="2025-01-16")
 
         # Patch _get_todays_games so predict() doesn't hit NBA.com.
         # Return a fake game that matches the seeded team (BOS).
@@ -327,7 +329,7 @@ class TestMultiMarketModel:
         _seed_game_logs(30)
         from models.nba.stat_model import train, predict
 
-        train(market=market)
+        train(market=market, cutoff_date="2025-01-16")
 
         fake_games = [
             {
@@ -367,7 +369,7 @@ class TestMultiMarketModel:
         _seed_game_logs(30)
         from models.nba.stat_model import train, predict
 
-        train(market="fg3m")
+        train(market="fg3m", cutoff_date="2025-01-16")
 
         fake_games = [
             {

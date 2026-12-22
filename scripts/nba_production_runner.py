@@ -1,9 +1,14 @@
 """NBA Production Runner: orchestrates the full daily NBA pipeline.
 
 Calls each pipeline stage in order:
-    1. ingest   — refresh player game logs from NBA.com
-    2. injuries — ingest injury / DNP data for the game date
-    3. predict  — train + predict all 4 markets (pts, reb, ast, fg3m)
+    1. ingest   — refresh player game logs, point-in-time defense, the slate's
+                  schedule and (for today/future) roster snapshots
+    2. injuries — the pregame injury report (today/future slates only)
+    3. predict  — train on games before the slate date, then predict all
+                  4 markets (pts, reb, ast, fg3m)
+
+Every stage reads only what was knowable before tipoff on --date, so a
+past-date run is a leak-free backtest of that slate.
     4. odds     — scrape player prop odds and upsert to nba_odds
     5. value    — compute Kelly value bets and materialise view
     6. risk     — run correlation / exposure risk checks
@@ -21,7 +26,7 @@ import json
 import logging
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -61,31 +66,59 @@ def stage_ingest(game_date: str, season: int) -> Dict[str, Any]:
         return _result("ingest", "skipped", f"module not found: {exc}")
 
     try:
+        from utils.nba_schedule import (
+            fetch_team_rosters,
+            nba_today,
+            save_team_rosters,
+            get_slate,
+        )
+
         logger.info("[ingest] starting")
         ingest(seasons=[season])
-        logger.info("[ingest] ingesting defensive stats season=%s", season)
-        ingest_defensive_stats(seasons=[season])
+        # Snapshot through the day before the slate (or yesterday, if sooner):
+        # never a snapshot that can contain the slate's own games.
+        yesterday = (date.fromisoformat(nba_today()) - timedelta(days=1)).isoformat()
+        day_before = (date.fromisoformat(game_date) - timedelta(days=1)).isoformat()
+        through = min(yesterday, day_before)
+        logger.info("[ingest] defensive stats season=%s through=%s", season, through)
+        ingest_defensive_stats(seasons=[season], through_date=through)
+        games = get_slate(game_date)
+        rosters = 0
+        if game_date >= nba_today():
+            rosters = save_team_rosters(fetch_team_rosters(season), nba_today())
         elapsed = round(time.monotonic() - t0, 1)
         logger.info("[ingest] done in %ss", elapsed)
-        return _result("ingest", "ok", f"season={season} elapsed={elapsed}s")
+        return _result(
+            "ingest",
+            "ok",
+            f"season={season} games={len(games)} roster_rows={rosters} elapsed={elapsed}s",
+        )
     except Exception as exc:
         logger.error("[ingest] failed: %s", exc)
         return _result("ingest", "error", str(exc))
 
 
 def stage_injuries(game_date: str, season: int) -> Dict[str, Any]:
-    """Stage 2: Ingest injury / DNP data for game_date."""
+    """Stage 2: Ingest the pregame injury report for game_date.
+
+    Never the box-score DNP detector: who sat out is the game's outcome.
+    A past date gets no report (none can be recovered after the fact).
+    """
     t0 = time.monotonic()
     try:
-        from scripts.ingest_nba_injuries import detect_dnps, save_injuries
+        from scripts.ingest_nba_injuries import fetch_pregame_injury_report, save_pregame_report
+        from utils.nba_schedule import nba_today
     except ImportError as exc:
         logger.warning("[injuries] module not available: %s", exc)
         return _result("injuries", "skipped", f"module not found: {exc}")
 
+    if game_date < nba_today():
+        return _result("injuries", "skipped", "past date: no pregame report is recoverable")
+
     try:
         logger.info("[injuries] starting")
-        injuries = detect_dnps(game_date)
-        saved = save_injuries(injuries) if injuries else 0
+        injuries = fetch_pregame_injury_report(game_date)
+        saved = save_pregame_report(injuries, game_date)
         elapsed = round(time.monotonic() - t0, 1)
         logger.info("[injuries] done in %ss — %d records", elapsed, saved)
         return _result("injuries", "ok", f"records={saved} elapsed={elapsed}s")
@@ -95,10 +128,20 @@ def stage_injuries(game_date: str, season: int) -> Dict[str, Any]:
 
 
 def stage_predict(game_date: str, season: int) -> Dict[str, Any]:
-    """Stage 3: Train MinutesModel then train + predict all stat markets."""
+    """Stage 3: Train MinutesModel then train + predict all stat markets.
+
+    Every model trains on games strictly before game_date, and the slate comes
+    from the schedule, so the run works pregame and a past-date run never sees
+    that date's box scores.
+    """
     t0 = time.monotonic()
     try:
-        from models.nba.stat_model import MODELED_MARKETS, predict, train
+        from models.nba.stat_model import (
+            MODELED_MARKETS,
+            predict,
+            resolve_slate,
+            train,
+        )
     except ImportError as exc:
         return _result("predict", "skipped", f"module not found: {exc}")
 
@@ -108,16 +151,15 @@ def stage_predict(game_date: str, season: int) -> Dict[str, Any]:
     try:
         import os
 
+        from models.nba import stat_model
         from models.nba.minutes_model import MinutesModel
 
         db_path = os.environ.get("SQLITE_DB_PATH", "nfl_data.db")
-        minutes_model_path = (
-            Path(__file__).parent.parent / "models" / "nba" / "minutes_model.joblib"
-        )
+        minutes_model_path = stat_model.MODEL_DIR / "minutes_model.joblib"
 
         mm = MinutesModel()
-        logger.info("[predict] training MinutesModel …")
-        result_mm = mm.train(db_path)
+        logger.info("[predict] training MinutesModel on games before %s …", game_date)
+        result_mm = mm.train(db_path, cutoff_date=game_date)
         logger.info(
             "[predict] MinutesModel cv_mae=%.3f n_samples=%d",
             result_mm["cv_mae"],
@@ -128,7 +170,15 @@ def stage_predict(game_date: str, season: int) -> Dict[str, Any]:
         except Exception as exc:
             logger.warning("[predict] could not save MinutesModel: %s", exc)
 
-        predictions = mm.predict(db_path, target_date=game_date)
+        from utils.nba_schedule import load_slate_players
+
+        _, games = resolve_slate(game_date)
+        from utils.nba_injury_adjustments import pregame_out_player_ids
+
+        slate = load_slate_players(game_date, games)
+        slate = slate[~slate["player_id"].isin(pregame_out_player_ids(game_date))]
+        players = slate.rename(columns={"team_abbreviation": "team"}).to_dict("records")
+        predictions = mm.predict(db_path, target_date=game_date, players=players)
         minutes_lookup = {
             p["player_id"]: {
                 "predicted_minutes": p["predicted_minutes"],
@@ -143,12 +193,13 @@ def stage_predict(game_date: str, season: int) -> Dict[str, Any]:
         )
 
     errors: List[str] = []
+    written: Dict[str, int] = {}
     for market in MODELED_MARKETS:
         try:
-            logger.info("[predict] training market=%s", market)
-            train(market)
+            logger.info("[predict] training market=%s on games before %s", market, game_date)
+            train(market, cutoff_date=game_date)
             logger.info("[predict] predicting market=%s date=%s", market, game_date)
-            predict(market, game_date, _minutes_lookup=minutes_lookup)
+            written[market] = predict(market, game_date, _minutes_lookup=minutes_lookup)
         except Exception as exc:
             logger.error("[predict] market=%s failed: %s", market, exc)
             errors.append(f"{market}: {exc}")
@@ -159,7 +210,7 @@ def stage_predict(game_date: str, season: int) -> Dict[str, Any]:
         return _result("predict", "error", "; ".join(errors))
 
     logger.info("[predict] all markets done in %ss", elapsed)
-    return _result("predict", "ok", f"markets={list(MODELED_MARKETS)} elapsed={elapsed}s")
+    return _result("predict", "ok", f"projections={written} elapsed={elapsed}s")
 
 
 def stage_odds(game_date: str, season: int) -> Dict[str, Any]:

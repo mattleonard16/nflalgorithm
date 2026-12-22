@@ -30,7 +30,10 @@ from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor, S
 from sklearn.linear_model import Ridge
 from sklearn.model_selection import TimeSeriesSplit
 
+from models.nba.model_meta import write_model_meta
 from utils.db import read_dataframe
+from utils.nba_defense import attach_point_in_time
+from utils.nba_schedule import append_target_rows, get_slate, load_slate_players
 
 logging.basicConfig(
     level=logging.INFO,
@@ -135,8 +138,15 @@ def _build_model() -> StackingRegressor:
     )
 
 
-def _load_game_logs(db_path: str, seasons: list[int] | None = None) -> pd.DataFrame:
-    """Load player game logs filtered to qualifying minute entries."""
+def _load_game_logs(
+    db_path: str,
+    seasons: list[int] | None = None,
+    cutoff_date: str | None = None,
+) -> pd.DataFrame:
+    """Load player game logs filtered to qualifying minute entries.
+
+    cutoff_date keeps only games strictly before that date.
+    """
     base_sql = (
         "SELECT player_id, player_name, team_abbreviation, season, "
         "game_id, game_date, matchup, min "
@@ -150,6 +160,10 @@ def _load_game_logs(db_path: str, seasons: list[int] | None = None) -> pd.DataFr
         base_sql += f"AND season IN ({placeholders}) "
         params.extend(seasons)
 
+    if cutoff_date is not None:
+        base_sql += "AND game_date < ? "
+        params.append(cutoff_date)
+
     base_sql += "ORDER BY player_id, game_date"
 
     import os
@@ -160,53 +174,15 @@ def _load_game_logs(db_path: str, seasons: list[int] | None = None) -> pd.DataFr
 
 
 def _lookup_opp_pace(df: pd.DataFrame) -> pd.DataFrame:
-    """Merge opponent pace (normalized) from nba_team_defensive_stats."""
+    """Attach point-in-time normalized opponent pace.
+
+    Each row reads its opponent's latest snapshot dated strictly before the
+    row's game_date (utils/nba_defense.py), so a game never sees its own pace.
+    """
     df = df.copy()
-
-    def_stats = read_dataframe(
-        "SELECT team_abbreviation, season, opp_pace "
-        "FROM nba_team_defensive_stats "
-        "ORDER BY team_abbreviation, season, as_of_date DESC"
-    )
-
-    if def_stats.empty:
-        df["opp_pace_normalized"] = 0.0
-        return df
-
-    def_stats = def_stats.drop_duplicates(subset=["team_abbreviation", "season"], keep="first")
-
-    pace_vals = def_stats["opp_pace"].dropna()
-    if len(pace_vals) > 1:
-        pace_mean = float(pace_vals.mean())
-        pace_std = float(pace_vals.std())
-        if pace_std > 0:
-            def_stats = def_stats.copy()
-            def_stats["opp_pace_normalized"] = (def_stats["opp_pace"] - pace_mean) / pace_std
-        else:
-            def_stats = def_stats.copy()
-            def_stats["opp_pace_normalized"] = 0.0
-    else:
-        def_stats = def_stats.copy()
-        def_stats["opp_pace_normalized"] = 0.0
-
     if "opponent" not in df.columns:
         df["opponent"] = df["matchup"].str.strip().str[-3:]
-
-    merge_df = def_stats[["team_abbreviation", "season", "opp_pace_normalized"]].rename(
-        columns={"team_abbreviation": "opponent"}
-    )
-
-    if "season" in df.columns:
-        df = df.merge(merge_df, on=["opponent", "season"], how="left")
-    else:
-        merge_df_no_season = (
-            merge_df.drop(columns=["season"])
-            .drop_duplicates(subset=["opponent"])
-        )
-        df = df.merge(merge_df_no_season, on=["opponent"], how="left")
-
-    df["opp_pace_normalized"] = df["opp_pace_normalized"].fillna(0.0)
-    return df
+    return attach_point_in_time(df, {"opp_pace": "opp_pace_normalized"})
 
 
 def _engineer_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -289,6 +265,12 @@ class MinutesModel:
 
     def __init__(self) -> None:
         self._model: StackingRegressor | None = None
+        self._trained_through: str | None = None
+        self._cutoff_date: str | None = None
+
+    @property
+    def is_trained(self) -> bool:
+        return self._model is not None
 
     # ------------------------------------------------------------------
     # Persistence
@@ -299,6 +281,8 @@ class MinutesModel:
         if self._model is None:
             raise RuntimeError("No trained model to save. Run train() first.")
         joblib.dump(self._model, path)
+        if self._trained_through is not None:
+            write_model_meta(path, self._trained_through, self._cutoff_date)
         log.info("[minutes] Model saved to %s", path)
 
     def load(self, path: str = str(DEFAULT_MODEL_PATH)) -> None:
@@ -313,7 +297,12 @@ class MinutesModel:
     # Training
     # ------------------------------------------------------------------
 
-    def train(self, db_path: str, seasons: list[int] | None = None) -> dict[str, Any]:
+    def train(
+        self,
+        db_path: str,
+        seasons: list[int] | None = None,
+        cutoff_date: str | None = None,
+    ) -> dict[str, Any]:
         """Train the minutes model and store it in self._model.
 
         Parameters
@@ -322,6 +311,9 @@ class MinutesModel:
             Path to the SQLite database (or ignored if DB_BACKEND=mysql).
         seasons : list[int] or None
             Filter to specific seasons. None uses all available data.
+        cutoff_date : str or None
+            Train only on games strictly before this date. A run for date D
+            must pass D, or the model fits on D's own minutes.
 
         Returns
         -------
@@ -329,13 +321,14 @@ class MinutesModel:
             {"cv_mae": float, "n_samples": int}
         """
         log.info("[minutes] Loading game logs …")
-        df = _load_game_logs(db_path, seasons=seasons)
+        df = _load_game_logs(db_path, seasons=seasons, cutoff_date=cutoff_date)
 
         if df.empty:
             log.error("[minutes] No data found. Run NBA ingest first.")
             return {"cv_mae": float("nan"), "n_samples": 0}
 
         log.info("[minutes] Engineering features on %d rows …", len(df))
+        trained_through = pd.to_datetime(df["game_date"]).max().strftime("%Y-%m-%d")
         df = _engineer_features(df)
         df = _lookup_opp_pace(df)
 
@@ -366,6 +359,8 @@ class MinutesModel:
         # Final model on all data
         self._model = _build_model()
         self._model.fit(X, y)
+        self._trained_through = trained_through
+        self._cutoff_date = cutoff_date
 
         train_mae = float(np.mean(np.abs(self._model.predict(X) - y)))
         log.info("[minutes] Training MAE: %.3f (full dataset)", train_mae)
@@ -384,6 +379,12 @@ class MinutesModel:
     ) -> list[dict[str, Any]]:
         """Predict minutes for players scheduled on target_date.
 
+        Uses only games strictly before target_date. Each player gets a
+        synthetic target-date row appended to his history before feature
+        engineering, so rolling minutes include his latest game and rest,
+        back-to-back, games-in-7-days, home and opponent pace describe the
+        target game rather than his previous one.
+
         Parameters
         ----------
         db_path : str
@@ -391,9 +392,11 @@ class MinutesModel:
         target_date : str
             Date string in YYYY-MM-DD format.
         players : list[dict] or None
-            Optional explicit player list. Each dict must contain at minimum:
-            {"player_id": ..., "team": ...}. If None, all players from teams
-            with historical logs before target_date are used.
+            Optional explicit player list. Each dict must contain at minimum
+            {"player_id": ..., "team": ...}; "opponent", "home_game" and
+            "game_id" describe the target game when known. If None, the slate
+            comes from the stored schedule and rosters; with no schedule, every
+            player with history is predicted with neutral game context.
 
         Returns
         -------
@@ -414,7 +417,7 @@ class MinutesModel:
         os.environ.setdefault("SQLITE_DB_PATH", db_path)
 
         # Load all historical logs before target_date
-        df_all = read_dataframe(
+        history = read_dataframe(
             "SELECT player_id, player_name, team_abbreviation, season, "
             "game_id, game_date, matchup, min "
             "FROM nba_player_game_logs "
@@ -423,34 +426,24 @@ class MinutesModel:
             [float(MIN_MINUTES_FILTER), target_date],
         )
 
-        if df_all.empty:
+        if history.empty:
             log.warning("[minutes] No historical logs found before %s.", target_date)
             return []
 
-        df_all = _engineer_features(df_all)
-        df_all = _lookup_opp_pace(df_all)
-
-        # Latest row per player = most recent rolling features
-        latest = (
-            df_all.sort_values("game_date")
-            .groupby("player_id")
-            .last()
-            .reset_index()
-        )
-
-        # Filter by provided player list if given
-        if players is not None:
-            requested_ids = {str(p["player_id"]) for p in players}
-            latest = latest[latest["player_id"].astype(str).isin(requested_ids)].copy()
+        slate = self._slate_frame(history, target_date, players)
 
         # Require minimum game history
-        game_counts = df_all.groupby("player_id").size().rename("game_count")
-        latest = latest.join(game_counts, on="player_id")
-        latest = latest[latest["game_count"] >= MIN_GAMES_FOR_PREDICTION].copy()
+        game_counts = history.groupby("player_id").size()
+        slate = slate[slate["player_id"].map(game_counts).fillna(0) >= MIN_GAMES_FOR_PREDICTION]
 
-        if latest.empty:
+        if slate.empty:
             log.info("[minutes] No qualifying players found for %s.", target_date)
             return []
+
+        combined = append_target_rows(history, slate, target_date)
+        feats = _engineer_features(combined)
+        feats = _lookup_opp_pace(feats)
+        latest = feats[feats["_is_target"].astype(bool)].reset_index(drop=True)
 
         X = latest[FEATURE_COLS].fillna(0).values
         raw_preds = self._model.predict(X)
@@ -458,13 +451,13 @@ class MinutesModel:
         preds = np.clip(raw_preds, 0.0, 48.0)
 
         # Per-player minutes sigma from historical variance (EWMA std)
-        player_min_history = df_all.groupby("player_id")["min"].apply(list)
+        player_min_history = history.groupby("player_id")["min"].apply(list)
 
         results: list[dict[str, Any]] = []
         for (_, row), pred in zip(latest.iterrows(), preds):
             pid = str(row["player_id"])
-            history = player_min_history.get(row["player_id"], [])
-            sigma = _compute_minutes_sigma(history)
+            hist = player_min_history.get(row["player_id"], [])
+            sigma = _compute_minutes_sigma(hist)
 
             results.append({
                 "player_id": pid,
@@ -480,6 +473,56 @@ class MinutesModel:
             target_date,
         )
         return results
+
+    @staticmethod
+    def _slate_frame(
+        history: pd.DataFrame,
+        target_date: str,
+        players: list[dict] | None,
+    ) -> pd.DataFrame:
+        """Players to predict, with player_name, game_id and a matchup string."""
+        latest = history.sort_values("game_date").groupby("player_id").tail(1)
+        names = dict(zip(latest["player_id"].astype(int), latest["player_name"]))
+
+        if players is not None:
+            slate = pd.DataFrame(
+                [
+                    {
+                        "player_id": int(p["player_id"]),
+                        "team_abbreviation": str(p.get("team") or p.get("team_abbreviation") or ""),
+                        "opponent": str(p.get("opponent") or ""),
+                        "home_game": int(p.get("home_game") or 0),
+                        "game_id": str(p.get("game_id") or ""),
+                    }
+                    for p in players
+                ],
+                columns=["player_id", "team_abbreviation", "opponent", "home_game", "game_id"],
+            )
+        else:
+            games = get_slate(target_date, fetch=False)
+            slate = load_slate_players(target_date, games) if games else pd.DataFrame()
+            if slate.empty:
+                log.warning(
+                    "[minutes] No schedule for %s; predicting all players with neutral context.",
+                    target_date,
+                )
+                slate = latest[["player_id", "team_abbreviation"]].copy()
+                slate["opponent"] = ""
+                slate["home_game"] = 0
+                slate["game_id"] = ""
+
+        slate = slate.copy()
+        slate["player_id"] = slate["player_id"].astype(int)
+        slate["player_name"] = slate["player_id"].map(names).fillna("")
+
+        def _matchup(row: pd.Series) -> str:
+            if not row["opponent"]:
+                return ""
+            sep = "vs." if int(row["home_game"]) == 1 else "@"
+            return f"{row['team_abbreviation']} {sep} {row['opponent']}"
+
+        slate["matchup"] = slate.apply(_matchup, axis=1) if not slate.empty else []
+        return slate.drop_duplicates(subset=["player_id"]).reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------

@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
-"""Ingest NBA injury / DNP data.
+"""Ingest NBA injury data into ``nba_injuries``.
 
-Retrospective mode: detects DNPs from nba_player_game_logs by finding
-players with min=0 or absent from games their team played.
+Two sources, kept apart by the ``source`` column:
 
-Writes rows to the ``nba_injuries`` table created by schema_migrations.
+* **Pregame report** (``fetch_pregame_injury_report``, the default CLI mode and
+  the production runner's injuries stage). Statuses published before tipoff.
+  This is the only source the projection pipeline reads (see
+  ``utils.nba_injury_adjustments.PREGAME_INJURY_SOURCES``). A report reflects
+  status at the moment it is fetched, so it is fetched only for today's or a
+  future slate; there is no way to recover a past date's pregame report.
+
+* **Retrospective DNPs** (``detect_dnps``, ``--retrospective``). Read from the
+  box score after the game: who logged 0 minutes or no line at all. That is
+  the outcome, not information available pregame, so it is stored with
+  ``source='game_logs'`` and never feeds a projection.
 
 Usage:
     python scripts/ingest_nba_injuries.py --date 2026-02-17
+    python scripts/ingest_nba_injuries.py --date 2026-02-17 --retrospective
 """
 
 from __future__ import annotations
@@ -21,9 +31,23 @@ from typing import List, Dict
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from utils.db import executemany, read_dataframe
+from utils.db import execute, executemany, read_dataframe
+from utils.nba_schedule import nba_today
 
 logger = logging.getLogger(__name__)
+
+ESPN_INJURIES_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
+SOURCE_ESPN = "espn_injury_report"
+SOURCE_GAME_LOGS = "game_logs"
+
+# Report status -> stored status. Only OUT changes projections today.
+_STATUS_MAP = {
+    "out": "OUT",
+    "doubtful": "DOUBTFUL",
+    "questionable": "QUESTIONABLE",
+    "day-to-day": "QUESTIONABLE",
+    "probable": "PROBABLE",
+}
 
 
 def _season_from_date(game_date: str) -> int:
@@ -33,7 +57,10 @@ def _season_from_date(game_date: str) -> int:
 
 
 def detect_dnps(game_date: str) -> List[Dict]:
-    """Detect players who did not play on *game_date*.
+    """Detect players who did not play on *game_date*, from its box scores.
+
+    Retrospective only: the result is the outcome of the game and must never
+    feed a projection for it. Rows carry ``source='game_logs'``.
 
     Algorithm:
     1. Find all teams that played on game_date from nba_player_game_logs.
@@ -95,7 +122,7 @@ def detect_dnps(game_date: str) -> List[Dict]:
             "game_date": game_date,
             "status": "OUT",
             "reason": "DNP — 0 minutes",
-            "source": "game_logs",
+            "source": SOURCE_GAME_LOGS,
             "scraped_at": scraped_at,
         })
 
@@ -118,12 +145,163 @@ def detect_dnps(game_date: str) -> List[Dict]:
             "game_date": game_date,
             "status": "OUT",
             "reason": "DNP — absent from game log",
-            "source": "game_logs",
+            "source": SOURCE_GAME_LOGS,
             "scraped_at": scraped_at,
         })
 
     logger.info("Detected %d DNPs for %s", len(injuries), game_date)
     return injuries
+
+
+def _normalize_name(name: str) -> str:
+    import re
+    import unicodedata
+
+    text = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode()
+    text = re.sub(r"[^a-z0-9 ]", "", text.lower())
+    text = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b", "", text)
+    return " ".join(text.split())
+
+
+def _team_name_to_abbreviation() -> Dict[str, str]:
+    try:
+        from nba_api.stats.static import teams as static_teams
+    except ImportError:
+        return {}
+    return {t["full_name"].lower(): t["abbreviation"] for t in static_teams.get_teams()}
+
+
+def _fetch_espn_payload() -> dict:
+    import requests
+
+    resp = requests.get(ESPN_INJURIES_URL, timeout=20)
+    resp.raise_for_status()
+    return resp.json()
+
+
+def parse_espn_injuries(
+    payload: dict,
+    game_date: str,
+    scraped_at: str,
+    player_lookup: Dict[tuple, int],
+    team_lookup: Dict[str, str],
+) -> List[Dict]:
+    """Turn ESPN's league injury payload into nba_injuries rows.
+
+    *player_lookup* maps (team_abbreviation, normalized name) to player_id.
+    Entries whose team or player cannot be resolved are skipped.
+    """
+    rows: List[Dict] = []
+    for team_block in payload.get("injuries") or []:
+        team = team_lookup.get(str(team_block.get("displayName", "")).lower())
+        if not team:
+            continue
+        for item in team_block.get("injuries") or []:
+            athlete = item.get("athlete") or {}
+            name = athlete.get("displayName")
+            status = _STATUS_MAP.get(str(item.get("status", "")).strip().lower())
+            if not name or not status:
+                continue
+            pid = player_lookup.get((team, _normalize_name(name)))
+            if pid is None:
+                continue
+            rows.append(
+                {
+                    "player_id": int(pid),
+                    "player_name": str(name),
+                    "team": team,
+                    "game_date": game_date,
+                    "status": status,
+                    "reason": item.get("shortComment") or (item.get("details") or {}).get("type"),
+                    "source": SOURCE_ESPN,
+                    "scraped_at": scraped_at,
+                }
+            )
+    return rows
+
+
+def _player_lookup(before_date: str) -> Dict[tuple, int]:
+    """(team, normalized name) -> player_id from games before *before_date*."""
+    df = read_dataframe(
+        "SELECT player_id, player_name, team_abbreviation, game_date "
+        "FROM nba_player_game_logs WHERE game_date < ?",
+        params=(before_date,),
+    )
+    if df.empty:
+        return {}
+    df = df.sort_values("game_date").groupby("player_id").tail(1)
+    return {
+        (str(r["team_abbreviation"]), _normalize_name(r["player_name"])): int(r["player_id"])
+        for r in df.to_dict("records")
+    }
+
+
+def fetch_pregame_injury_report(game_date: str, payload: dict | None = None) -> List[Dict]:
+    """Fetch the current injury report as pregame statuses for *game_date*.
+
+    Refuses past dates: the report describes status now, and stamping it on a
+    completed date would hand a backtest information it did not have.
+    """
+    if game_date < nba_today():
+        logger.warning(
+            "No pregame injury report for past date %s: reports cannot be recovered after "
+            "the fact. Projections for it run without injury adjustments.",
+            game_date,
+        )
+        return []
+    if payload is None:
+        try:
+            payload = _fetch_espn_payload()
+        except Exception as exc:
+            logger.warning("Injury report fetch failed: %s", exc)
+            return []
+    scraped_at = datetime.now(timezone.utc).isoformat()
+    rows = parse_espn_injuries(
+        payload,
+        game_date,
+        scraped_at,
+        _player_lookup(game_date),
+        _team_name_to_abbreviation(),
+    )
+    logger.info("Pregame injury report for %s: %d players listed", game_date, len(rows))
+    return rows
+
+
+def save_pregame_report(injuries: List[Dict], game_date: str) -> int:
+    """Replace *game_date*'s pregame rows with this report.
+
+    The latest report wins: a player upgraded since the last fetch drops out.
+    Retrospective game-log rows are left alone.
+    """
+    execute(
+        "DELETE FROM nba_injuries WHERE game_date = ? AND source = ?",
+        (game_date, SOURCE_ESPN),
+    )
+    if not injuries:
+        return 0
+    sql = """
+        INSERT OR REPLACE INTO nba_injuries
+            (player_id, player_name, team, game_date, status, reason, source, scraped_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """
+    executemany(
+        sql,
+        [
+            (
+                r["player_id"],
+                r["player_name"],
+                r.get("team"),
+                r["game_date"],
+                r["status"],
+                r.get("reason"),
+                r["source"],
+                r["scraped_at"],
+            )
+            for r in injuries
+        ],
+    )
+    logger.info("Saved %d pregame injury rows for %s.", len(injuries), game_date)
+    return len(injuries)
 
 
 def save_injuries(injuries: List[Dict]) -> int:
@@ -164,6 +342,11 @@ def main() -> None:
         metavar="YYYY-MM-DD",
         help="Game date to process",
     )
+    parser.add_argument(
+        "--retrospective",
+        action="store_true",
+        help="Record post-game DNPs from box scores (never used by projections)",
+    )
     args = parser.parse_args()
 
     try:
@@ -174,9 +357,12 @@ def main() -> None:
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
-    injuries = detect_dnps(args.date)
-    count = save_injuries(injuries)
-    logger.info("Done. %d injury rows written for %s.", count, args.date)
+    if args.retrospective:
+        count = save_injuries(detect_dnps(args.date))
+        logger.info("Done. %d retrospective DNP rows written for %s.", count, args.date)
+        return
+    count = save_pregame_report(fetch_pregame_injury_report(args.date), args.date)
+    logger.info("Done. %d pregame injury rows written for %s.", count, args.date)
 
 
 if __name__ == "__main__":

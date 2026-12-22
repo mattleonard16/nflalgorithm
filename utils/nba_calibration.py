@@ -2,6 +2,12 @@
 
 Market-specific calibrators (pts/reb/ast/fg3m) trained from historical
 nba_bet_outcomes. Falls back to identity calibration when insufficient data.
+
+The calibrator maps the value engine's raw win probability to a calibrated
+one, so it is fit on that same raw probability: ``nba_bet_outcomes.p_win``,
+recorded at grading from the materialized view (pre-calibration). Outcomes
+graded before that column existed have no probability and are skipped; they
+are not reconstructed from edge. Pushes are excluded (neither win nor loss).
 """
 
 from __future__ import annotations
@@ -21,19 +27,61 @@ _MARKETS = ["pts", "reb", "ast", "fg3m"]
 
 
 def _compute_p_win_from_row(row: pd.Series) -> float | None:
-    """Derive raw probability proxy from nba_bet_outcomes row.
-
-    Uses edge_at_placement as proxy if available; otherwise falls back to
-    a conservative 0.5 baseline (not useful for calibration, so returns None).
-    """
-    edge = row.get("edge_at_placement")
-    if edge is None or (isinstance(edge, float) and pd.isna(edge)):
+    """The stored pre-calibration p_win for an outcome row, or None if absent."""
+    p = row.get("p_win")
+    if p is None or (isinstance(p, float) and pd.isna(p)):
         return None
-    # edge_at_placement = p_win - implied_prob, so p_win ~ implied_prob + edge
-    # Without implied_prob stored, treat edge+0.5 as a rough proxy.
-    # Clip to valid probability range.
-    raw_p = float(edge) + 0.5
-    return max(0.0, min(1.0, raw_p))
+    p = float(p)
+    if not 0.0 <= p <= 1.0:
+        return None
+    return p
+
+
+def load_calibration_outcomes(
+    market: str | None = None,
+    before_date: str | None = None,
+    from_date: str | None = None,
+) -> pd.DataFrame:
+    """Settled win/loss outcomes with a stored p_win.
+
+    Columns: game_date, market, p_win, y (1 win, 0 loss). *before_date* keeps
+    games strictly before it; *from_date* keeps games on or after it.
+    """
+    sql = (
+        "SELECT game_date, market, p_win, result FROM nba_bet_outcomes "
+        "WHERE p_win IS NOT NULL AND LOWER(result) IN ('win', 'loss')"
+    )
+    params: list = []
+    if market is not None:
+        sql += " AND market = ?"
+        params.append(market)
+    if before_date is not None:
+        sql += " AND game_date < ?"
+        params.append(before_date)
+    if from_date is not None:
+        sql += " AND game_date >= ?"
+        params.append(from_date)
+    df = read_dataframe(sql, params)
+    if df.empty:
+        return pd.DataFrame(columns=["game_date", "market", "p_win", "y"])
+    df = df.copy()
+    df["p_win"] = pd.to_numeric(df["p_win"], errors="coerce")
+    df = df[df["p_win"].between(0.0, 1.0)]
+    df["y"] = (df["result"].str.lower() == "win").astype(int)
+    return df[["game_date", "market", "p_win", "y"]].reset_index(drop=True)
+
+
+def holdout_cutoff(game_dates: pd.Series, holdout_frac: float = 0.2) -> str | None:
+    """First date of the most recent ~*holdout_frac* of distinct game dates.
+
+    Fit on games before it, score on games from it on. None when there are
+    fewer than two distinct dates to split.
+    """
+    dates = sorted(set(str(d)[:10] for d in game_dates))
+    if len(dates) < 2:
+        return None
+    idx = min(len(dates) - 1, max(1, int(round(len(dates) * (1.0 - holdout_frac)))))
+    return dates[idx]
 
 
 class NBACalibrator:
@@ -43,14 +91,16 @@ class NBACalibrator:
         self._calibrators: dict[str, IsotonicRegression] = {}
         self._sample_counts: dict[str, int] = {}
 
-    def fit(self, min_samples: int = _DEFAULT_MIN_SAMPLES) -> dict[str, int]:
-        """Train calibrators from nba_bet_outcomes table.
+    def fit(
+        self,
+        min_samples: int = _DEFAULT_MIN_SAMPLES,
+        before_date: str | None = None,
+    ) -> dict[str, int]:
+        """Train calibrators from nba_bet_outcomes.
 
-        For each market (pts/reb/ast/fg3m):
-        1. Load rows from nba_bet_outcomes where result is not NULL.
-        2. Extract raw probability proxy from edge_at_placement.
-        3. Binary outcome: result == 'win' -> 1, else -> 0.
-        4. Fit IsotonicRegression if n_samples >= min_samples.
+        For each market, fit IsotonicRegression on (stored p_win, win=1/loss=0)
+        when there are at least *min_samples* settled outcomes. *before_date*
+        restricts training to games strictly before it, for time holdouts.
 
         Returns {market: n_samples} for markets with sufficient data.
         """
@@ -59,43 +109,40 @@ class NBACalibrator:
         sample_counts: dict[str, int] = {}
         calibrators: dict[str, IsotonicRegression] = {}
 
-        outcomes = read_dataframe(
-            "SELECT market, result, edge_at_placement "
-            "FROM nba_bet_outcomes WHERE result IS NOT NULL"
-        )
-
-        if outcomes.empty:
-            self._calibrators = {}
-            self._sample_counts = {}
-            return {}
-
+        outcomes = load_calibration_outcomes(before_date=before_date)
         for market in _MARKETS:
-            market_df = outcomes[outcomes["market"] == market].copy()
-
-            if market_df.empty:
-                continue
-
-            # Compute p_win proxy for each row
-            p_raw_values = [_compute_p_win_from_row(row) for _, row in market_df.iterrows()]
-            valid_mask = [p is not None for p in p_raw_values]
-            p_raw_valid = [p for p in p_raw_values if p is not None]
-
-            valid_df = market_df[valid_mask].copy()
-            y = (valid_df["result"].str.lower() == "win").astype(int).tolist()
-
-            n = len(p_raw_valid)
+            market_df = outcomes[outcomes["market"] == market]
+            n = len(market_df)
             if n < min_samples:
                 continue
-
             iso = IsotonicRegression(y_min=0.0, y_max=1.0, out_of_bounds="clip")
-            iso.fit([[p] for p in p_raw_valid], y)
-
+            iso.fit(market_df[["p_win"]].to_numpy(), market_df["y"].to_numpy())
             calibrators[market] = iso
             sample_counts[market] = n
 
         self._calibrators = calibrators
         self._sample_counts = sample_counts
         return dict(sample_counts)
+
+    def brier_score(
+        self,
+        market: str,
+        from_date: str | None = None,
+        before_date: str | None = None,
+        calibrated: bool = True,
+    ) -> tuple[float | None, int]:
+        """Brier score (mean squared error) on outcomes in a date window.
+
+        Returns (score, n). Score is None when the window has no outcomes.
+        """
+        df = load_calibration_outcomes(market, before_date=before_date, from_date=from_date)
+        if df.empty:
+            return None, 0
+        p = df["p_win"].tolist()
+        if calibrated:
+            p = [self.calibrate(x, market) for x in p]
+        score = sum((pi - yi) ** 2 for pi, yi in zip(p, df["y"].tolist(), strict=True)) / len(df)
+        return round(score, 6), len(df)
 
     def calibrate(self, p_raw: float, market: str) -> float:
         """Apply calibration. Falls back to identity if no calibrator for market."""
@@ -131,27 +178,14 @@ class NBACalibrator:
         Requires that the calibrator was fit with raw training data available;
         this method rebuilds from nba_bet_outcomes for the given market.
         """
-        outcomes = read_dataframe(
-            "SELECT result, edge_at_placement FROM nba_bet_outcomes "
-            "WHERE result IS NOT NULL AND market = ?",
-            (market,),
-        )
-
+        outcomes = load_calibration_outcomes(market)
         if outcomes.empty:
             return pd.DataFrame(
                 columns=["bin_center", "predicted_prob", "observed_freq", "count"]
             )
 
-        p_raw_values = [_compute_p_win_from_row(row) for _, row in outcomes.iterrows()]
-        valid_mask = [p is not None for p in p_raw_values]
-        p_raw_valid = [p for p in p_raw_values if p is not None]
-        valid_outcomes = outcomes[valid_mask].copy()
-        y_arr = (valid_outcomes["result"].str.lower() == "win").astype(int).tolist()
-
-        if not p_raw_valid:
-            return pd.DataFrame(
-                columns=["bin_center", "predicted_prob", "observed_freq", "count"]
-            )
+        p_raw_valid = outcomes["p_win"].tolist()
+        y_arr = outcomes["y"].tolist()
 
         # Apply calibration if available
         if market in self._calibrators:

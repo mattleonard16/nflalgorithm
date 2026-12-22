@@ -29,6 +29,11 @@ DAMPING_FACTOR = 0.6
 # Sigma inflation when an injury boost is applied — less certainty.
 SIGMA_INFLATION = 0.20  # +20%
 
+# nba_injuries sources published before tipoff. Rows from any other source
+# (notably 'game_logs', DNPs read off the box score) describe the game's
+# outcome and must never move its projection.
+PREGAME_INJURY_SOURCES = ("espn_injury_report",)
+
 # Maximum allowed boost multiplier — prevents runaway projections when
 # many starters are simultaneously OUT (e.g. 3-4x would be unrealistic).
 MAX_BOOST_MULTIPLIER = 1.50
@@ -54,24 +59,29 @@ def _get_team_market_shares(
     team: str,
     market: str,
     season: int,
+    before_date: str | None = None,
 ) -> Dict[int, float]:
     """Return {player_id: fraction_of_team_total} for *market* on *team*.
 
     E.g. if player A averaged 25 pts and the team averaged 110 pts per game,
-    player A's share = 25 / 110 ≈ 0.227.
+    player A's share = 25 / 110 ≈ 0.227. With *before_date*, only games
+    strictly before it count, so a slate's shares exclude its own box scores.
     """
     stat_col = _MARKET_TO_STAT.get(market)
     if stat_col is None:
         return {}
 
     try:
-        df = read_dataframe(
+        sql = (
             f"SELECT player_id, AVG({stat_col}) as avg_stat "
             "FROM nba_player_game_logs "
             "WHERE team_abbreviation = ? AND season = ? AND min > 0 "
-            "GROUP BY player_id",
-            params=(team, season),
         )
+        params: tuple = (team, season)
+        if before_date is not None:
+            sql += "AND game_date < ? "
+            params = (*params, before_date)
+        df = read_dataframe(sql + "GROUP BY player_id", params=params)
     except Exception as exc:
         logger.warning("Could not load market shares for %s/%s: %s", team, market, exc)
         return {}
@@ -90,17 +100,40 @@ def _get_team_market_shares(
 
 
 def _get_out_players(team: str, game_date: str) -> List[Dict]:
-    """Return list of OUT players for *team* on *game_date*."""
+    """Return players a pregame report listed OUT for *team* on *game_date*.
+
+    Only pregame sources count, and only reports fetched no later than the
+    game date (UTC date of ``scraped_at``; a fetch after ~7pm ET lands on the
+    next UTC day and is dropped as likely post-tip).
+    """
+    placeholders = ",".join("?" for _ in PREGAME_INJURY_SOURCES)
     try:
         df = read_dataframe(
             "SELECT player_id, player_name FROM nba_injuries "
-            "WHERE team = ? AND game_date = ? AND status = 'OUT'",
-            params=(team, game_date),
+            "WHERE team = ? AND game_date = ? AND status = 'OUT' "
+            f"AND source IN ({placeholders}) AND SUBSTR(scraped_at, 1, 10) <= ?",
+            params=(team, game_date, *PREGAME_INJURY_SOURCES, game_date),
         )
         return df.to_dict("records")
     except Exception as exc:
         logger.debug("No injury data for %s on %s: %s", team, game_date, exc)
         return []
+
+
+def pregame_out_player_ids(game_date: str) -> set[int]:
+    """Players any pregame report listed OUT for *game_date* (all teams)."""
+    placeholders = ",".join("?" for _ in PREGAME_INJURY_SOURCES)
+    try:
+        df = read_dataframe(
+            "SELECT player_id FROM nba_injuries "
+            "WHERE game_date = ? AND status = 'OUT' "
+            f"AND source IN ({placeholders}) AND SUBSTR(scraped_at, 1, 10) <= ?",
+            params=(game_date, *PREGAME_INJURY_SOURCES, game_date),
+        )
+    except Exception as exc:
+        logger.debug("No injury data for %s: %s", game_date, exc)
+        return set()
+    return set(df["player_id"].astype(int))
 
 
 def compute_teammate_absence_boost(
@@ -133,7 +166,7 @@ def compute_teammate_absence_boost(
     if not out_teammates:
         return base_mu, 1.0, []
 
-    market_shares = _get_team_market_shares(team, market, season)
+    market_shares = _get_team_market_shares(team, market, season, before_date=game_date)
     if not market_shares:
         return base_mu, 1.0, []
 

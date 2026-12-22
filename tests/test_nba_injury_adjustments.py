@@ -623,7 +623,9 @@ class TestApplyInjuryAdjustments:
         def fake_out_players(team: str, game_date: str) -> List[Dict]:
             return out_players_bos if team == "BOS" else []
 
-        def fake_market_shares(team: str, market: str, season: int) -> Dict[int, float]:
+        def fake_market_shares(
+            team: str, market: str, season: int, before_date: str | None = None
+        ) -> Dict[int, float]:
             return market_shares_bos if team == "BOS" else {}
 
         mock_out.side_effect = fake_out_players

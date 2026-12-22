@@ -1,7 +1,7 @@
 # NFL Algorithm Professional Pipeline Makefile - UV Enhanced
 # Supports both UV and traditional venv for seamless transition
 
-.PHONY: help list-targets install install-uv install-venv runtime-preflight runtime-production-preflight doctor doctor-production doctor-freshness doctor-season doctor-preseason migrate test lint format validate mae-gate optimize dashboard api-preflight api-serve api api-prod-serve api-prod pipeline-worker pipeline-worker-once frontend-install frontend-dev frontend-build fullstack clean report validate-report backfill-accuracy run-agents ingest-nfl ingest-nba nba-train nba-predict nba-odds nba-value nba-risk nba-agents nba-full nba-train-pts nba-train-reb nba-train-ast nba-train-fg3m nba-grade nba-injuries nba-learn nba-report nba-tune nfl-train nfl-tune demo nba-importance nba-drift nba-calibrate nba-backtest week week-update week-predict week-train-predict week-refresh week-materialize week-grade week-lines week-research week-auto week-auto-refresh install-week-refresh db-analyze nfl-backtest nfl-replay production-run health
+.PHONY: help list-targets install install-uv install-venv runtime-preflight runtime-production-preflight doctor doctor-production doctor-freshness doctor-season doctor-preseason migrate test lint format validate mae-gate optimize dashboard api-preflight api-serve api api-prod-serve api-prod pipeline-worker pipeline-worker-once frontend-install frontend-dev frontend-build fullstack clean report validate-report backfill-accuracy run-agents ingest-nfl ingest-nba nba-train nba-predict nba-odds nba-value nba-risk nba-agents nba-full nba-train-pts nba-train-reb nba-train-ast nba-train-fg3m nba-grade nba-injuries nba-learn nba-report nba-tune nfl-train nfl-tune demo nba-importance nba-drift nba-calibrate nba-backtest nba-defense-backfill week week-update week-predict week-train-predict week-refresh week-materialize week-grade week-lines week-research week-auto week-auto-refresh install-week-refresh db-analyze nfl-backtest nfl-replay production-run health
 
 # Load a Make-compatible local environment file without adding a dotenv dependency.
 ENV_FILE ?= .env
@@ -497,13 +497,15 @@ ingest-nba:
 	@echo "Ingesting NBA player game logs via nba_api..."
 	$(DB_ENV) $(PYTHON) scripts/ingest_nba_data.py
 
-# Train NBA models for all markets
-nba-train:
-	@echo "Training NBA models for all markets..."
-	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --train --market all
-
 # Generate NBA projections for all markets (use NBA_DATE=YYYY-MM-DD for historical)
 NBA_DATE ?= $(shell date +%Y-%m-%d)
+
+# Train NBA models for all markets on games strictly before NBA_DATE, so a
+# past-date nba-predict never sees that date's box scores.
+nba-train:
+	@echo "Training NBA models for all markets on games before $(NBA_DATE)..."
+	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --train --market all --date $(NBA_DATE)
+
 nba-predict:
 	@echo "Generating NBA projections for all markets for $(NBA_DATE)..."
 	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --predict --market all --date $(NBA_DATE)
@@ -534,8 +536,10 @@ nba-agents:
 	$(DB_ENV) $(PYTHON) -m agents.nba_coordinator --date $(NBA_DATE)
 
 # Ingest NBA injury / DNP data for a given date
+# Pregame injury report for today's or a future slate (past dates get none).
+# Post-game DNPs: scripts/ingest_nba_injuries.py --date D --retrospective
 nba-injuries:
-	@echo "Ingesting NBA injury data for $(NBA_DATE)..."
+	@echo "Ingesting the NBA pregame injury report for $(NBA_DATE)..."
 	$(DB_ENV) $(PYTHON) scripts/ingest_nba_injuries.py --date $(NBA_DATE)
 
 # Grade NBA bets against actual results
@@ -567,8 +571,8 @@ nba-full:
 	@echo "Running full NBA pipeline..."
 	$(MAKE) ingest-nba
 	$(MAKE) nba-train
-	$(MAKE) nba-predict
 	$(MAKE) nba-injuries
+	$(MAKE) nba-predict
 	$(MAKE) nba-odds
 	$(MAKE) nba-value
 	$(MAKE) nba-risk
@@ -594,22 +598,28 @@ nba-tune:
 # Individual market training targets
 nba-train-pts:
 	@echo "Training NBA points (PTS) model..."
-	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --train --market pts
+	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --train --market pts --date $(NBA_DATE)
 
 nba-train-reb:
 	@echo "Training NBA rebounds (REB) model..."
-	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --train --market reb
+	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --train --market reb --date $(NBA_DATE)
 
 nba-train-ast:
 	@echo "Training NBA assists (AST) model..."
-	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --train --market ast
+	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --train --market ast --date $(NBA_DATE)
 
 nba-train-fg3m:
 	@echo "Training NBA 3-pointers made (FG3M) model..."
-	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --train --market fg3m
+	$(DB_ENV) $(PYTHON) models/nba/stat_model.py --train --market fg3m --date $(NBA_DATE)
 
 nba-defense:
 	$(DB_ENV) uv run python -c "from scripts.ingest_nba_data import ingest_defensive_stats; ingest_defensive_stats()"
+
+# Weekly point-in-time defense snapshots across a past stretch, so training rows
+# get real opponent features instead of the neutral 0.0 before the first snapshot.
+#   make nba-defense-backfill NBA_SEASON=2024 START=2024-10-29 END=2025-04-13
+nba-defense-backfill:
+	$(DB_ENV) uv run python -c "from scripts.ingest_nba_data import backfill_defensive_snapshots as b; print(b($(NBA_SEASON), '$(START)', '$(END)'), 'snapshots')"
 
 # Compute NBA feature importance for all trained markets
 nba-importance:

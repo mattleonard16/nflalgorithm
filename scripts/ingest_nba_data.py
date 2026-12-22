@@ -14,7 +14,7 @@ import argparse
 import logging
 import sys
 import time
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -214,18 +214,33 @@ def _team_name_to_abbr(team_name: str) -> str:
     return NBA_TEAM_ABBR.get(team_name, team_name[:3].upper())
 
 
-def _fetch_team_defensive_stats(season_year: int) -> pd.DataFrame:
-    """Fetch team defensive ratings and pace for a season from nba_api."""
+def _default_through_date() -> str:
+    """Yesterday on the NBA calendar: the last date whose games are all final."""
+    from utils.nba_schedule import nba_today
+
+    return (date.fromisoformat(nba_today()) - timedelta(days=1)).isoformat()
+
+
+def _fetch_team_defensive_stats(season_year: int, through_date: str | None = None) -> pd.DataFrame:
+    """Fetch season-to-date team defense and pace through *through_date*.
+
+    The snapshot is stored with ``as_of_date = through_date`` and includes no
+    game after it, so models can join it to any game dated later
+    (utils/nba_defense.py). Defaults to yesterday.
+    """
     from nba_api.stats.endpoints import LeagueDashTeamStats
 
+    through_date = through_date or _default_through_date()
+    date_to = date.fromisoformat(through_date).strftime("%m/%d/%Y")
     season_str = _season_str(season_year)
-    log.info("Fetching team defensive stats for %s ...", season_str)
+    log.info("Fetching team defensive stats for %s through %s ...", season_str, through_date)
 
     # Per-100 possessions stats for defensive ratings
     def _fetch_per100() -> pd.DataFrame:
         stats = LeagueDashTeamStats(
             season=season_str,
             per_mode_detailed="Per100Possessions",
+            date_to_nullable=date_to,
         )
         df = stats.get_data_frames()[0]
         time.sleep(REQUEST_DELAY_SECONDS)
@@ -243,6 +258,7 @@ def _fetch_team_defensive_stats(season_year: int) -> pd.DataFrame:
             season=season_str,
             per_mode_detailed="PerGame",
             measure_type_detailed_defense="Advanced",
+            date_to_nullable=date_to,
         )
         df = stats.get_data_frames()[0]
         time.sleep(REQUEST_DELAY_SECONDS)
@@ -260,11 +276,10 @@ def _fetch_team_defensive_stats(season_year: int) -> pd.DataFrame:
     # Map team names to abbreviations since API no longer returns TEAM_ABBREVIATION
     team_abbrs = df_per100["TEAM_NAME"].apply(_team_name_to_abbr)
 
-    today = date.today().isoformat()
     result = pd.DataFrame({
         "team_abbreviation": team_abbrs,
         "season": season_year,
-        "as_of_date": today,
+        "as_of_date": through_date,
         "def_rating": df_per100.get("DEF_RATING", pd.Series([None] * len(df_per100))),
         "opp_pts_per100": df_per100.get("OPP_PTS", pd.Series([None] * len(df_per100))),
         "opp_reb_per100": df_per100.get("OPP_REB", pd.Series([None] * len(df_per100))),
@@ -284,10 +299,13 @@ def _fetch_team_defensive_stats(season_year: int) -> pd.DataFrame:
     return result
 
 
-def ingest_defensive_stats(seasons: list[int] = DEFAULT_SEASONS) -> None:
-    """Ingest team defensive stats for the given seasons."""
+def ingest_defensive_stats(
+    seasons: list[int] = DEFAULT_SEASONS,
+    through_date: str | None = None,
+) -> None:
+    """Store one point-in-time defensive snapshot per season through *through_date*."""
     for season in seasons:
-        df = _fetch_team_defensive_stats(season)
+        df = _fetch_team_defensive_stats(season, through_date=through_date)
         if df.empty:
             log.warning("No defensive stats for season %d", season)
             continue
@@ -305,6 +323,28 @@ def ingest_defensive_stats(seasons: list[int] = DEFAULT_SEASONS) -> None:
             rows,
         )
         log.info("Stored defensive stats for %d teams (season %d)", len(rows), season)
+
+
+def backfill_defensive_snapshots(
+    season: int,
+    start_date: str,
+    end_date: str,
+    step_days: int = 7,
+) -> int:
+    """Store weekly snapshots across a past stretch of *season*.
+
+    Without these, every game before the first stored snapshot gets the neutral
+    0.0 defense feature in training while live predictions get real values.
+    Returns the number of snapshots requested.
+    """
+    current = date.fromisoformat(start_date)
+    end = date.fromisoformat(end_date)
+    count = 0
+    while current <= end:
+        ingest_defensive_stats([season], through_date=current.isoformat())
+        count += 1
+        current += timedelta(days=step_days)
+    return count
 
 
 def data_freshness_check(db_path: str, max_stale_days: int = 3) -> None:
