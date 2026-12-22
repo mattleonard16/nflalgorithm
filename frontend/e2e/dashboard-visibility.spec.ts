@@ -461,3 +461,37 @@ test.describe("Bets published card", () => {
     ).toBe(false);
   });
 });
+
+test.describe("Phone navigation", () => {
+  test.use({ viewport: { width: 390, height: 844 } });
+
+  test("reaches every page through the dock and the More sheet", async ({ page }) => {
+    await mockDashboardApi(page, [], {
+      projectionWeeks: [{ season: 2026, week: 1 }],
+      picks: [samplePick],
+    });
+    await page.goto("/", { waitUntil: "domcontentloaded" });
+
+    const dock = page.getByRole("navigation", { name: "Mobile navigation" });
+    await expect(dock.getByRole("link")).toHaveText([
+      "Slate",
+      "Bets",
+      "Performance",
+      "Analytics",
+    ]);
+    await dock.getByRole("button", { name: "More" }).click();
+    const more = page.getByRole("navigation", { name: "More pages" });
+    await expect(more.getByRole("link")).toHaveText(["Backtest", "System", "Settings"]);
+    await expect(page.locator("#mobile-more").getByRole("link", { name: "nba" })).toBeVisible();
+
+    await page.keyboard.press("Escape");
+    await expect(more).toHaveCount(0);
+  });
+});
+
+test("an empty likely-to-play slate offers the full roster", async ({ page }) => {
+  await mockDashboardApi(page, [], { projectionWeeks: [{ season: 2026, week: 1 }] });
+  await page.goto("/", { waitUntil: "domcontentloaded" });
+  await page.getByRole("button", { name: "Show everyone on the roster" }).click();
+  await expect(page.getByText("No projections are stored for this week.")).toBeVisible();
+});

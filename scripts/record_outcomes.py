@@ -11,11 +11,10 @@ Usage:
 import argparse
 import hashlib
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 
-from config import config
 from utils.best_line import best_line_per_bet
 from utils.clv import STATUS_OK, compute_clv, resolve_closing_lines
 from utils.db import execute, executemany, get_backend, get_connection, read_dataframe
@@ -25,11 +24,13 @@ from utils.grading import (
     calculate_profit_units,
     get_confidence_tier,
     grade_bet,
+    known_bet_ids,
     settled_roi_pct,
 )
 from utils.live_odds import kickoffs_from_games
 from utils.nfl_markets import MARKET_TO_STAT, synthesize_anytime_td
 from utils.odds_quality import SYNTHETIC_SPORTSBOOK, is_synthetic_book
+from utils.user_bets import grade_user_bets
 
 
 def make_bet_id(
@@ -51,7 +52,60 @@ def make_bet_id(
     return hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
 
 
-# Market to stat column mapping
+def _load_games(season: int, week: int) -> pd.DataFrame:
+    return read_dataframe(
+        "SELECT game_id, home_team, away_team, kickoff_utc FROM games "
+        "WHERE season = ? AND week = ?",
+        params=(season, week),
+    )
+
+
+def _load_actuals(season: int, week: int) -> Tuple[pd.DataFrame, Set[str]]:
+    """The week's stat rows keyed by bet ids, and every id tied to a real player."""
+    # Load actual stats
+    actuals_query = """
+        SELECT
+            player_id, gsis_id, season, week, name, team, position,
+            rushing_yards, receiving_yards, passing_yards,
+            receptions, targets, rushing_tds, receiving_tds
+        FROM player_stats_enhanced
+        WHERE season = ? AND week = ?
+    """
+    actuals = read_dataframe(actuals_query, params=(season, week))
+
+    # Identity sources for this week. The snapshot records the id each player
+    # was projected (and therefore bet) under that week; the roster is the
+    # season-current id, rewritten on a trade, so it only fills gaps.
+    roster = read_dataframe(
+        "SELECT gsis_id, player_id FROM nfl_roster_players WHERE season = ?",
+        params=(season,),
+    )
+    snapshots = read_dataframe(
+        "SELECT season, week, gsis_id, player_id FROM nfl_player_context_snapshots "
+        "WHERE season = ? AND week = ?",
+        params=(season, week),
+    )
+    known_ids = known_bet_ids(roster, snapshots)
+
+    if actuals.empty:
+        print(f"WARNING: No actual stats found for {season} Week {week}")
+    else:
+        print(f"Found actual stats for {len(actuals)} players")
+        # Bets and stats mint `player_id` from different spellings of the same
+        # name, so matching on it alone finds nothing and grades the week as
+        # pushes. Re-key the stats onto the bets' ids via nflverse's gsis_id.
+        if roster.empty and snapshots.empty:
+            print(
+                f"WARNING: no roster or context-snapshot rows for {season} Week {week}; "
+                "cannot align stat ids to bet ids, so bets will only match where the "
+                "two already agree"
+            )
+        else:
+            actuals = align_actuals_to_bets(actuals, roster, snapshots)
+        actuals = synthesize_anytime_td(actuals)
+    return actuals, known_ids
+
+
 def grade_bets(season: int, week: int, include_unfinished: bool = False) -> List[Dict]:
     """
     Compare predictions to actuals for a given week.
@@ -78,7 +132,7 @@ def grade_bets(season: int, week: int, include_unfinished: bool = False) -> List
         SELECT
             season, week, player_id, event_id, team, team_odds,
             market, sportsbook, line, price, side, mu, sigma, p_win,
-            edge_percentage, expected_roi, kelly_fraction, stake,
+            implied_prob, implied_prob_under, edge_percentage, expected_roi, kelly_fraction, stake,
             generated_at
         FROM materialized_value_view
         WHERE season = ? AND week = ?
@@ -102,39 +156,11 @@ def grade_bets(season: int, week: int, include_unfinished: bool = False) -> List
             print("No real sportsbook lines to grade")
             return []
 
-    # Load actual stats
-    actuals_query = """
-        SELECT
-            player_id, gsis_id, season, week, name, team, position,
-            rushing_yards, receiving_yards, passing_yards,
-            receptions, targets, rushing_tds, receiving_tds
-        FROM player_stats_enhanced
-        WHERE season = ? AND week = ?
-    """
-    actuals = read_dataframe(actuals_query, params=(season, week))
-
-    if actuals.empty:
-        print(f"WARNING: No actual stats found for {season} Week {week}")
-        print("All bets will be marked as pushes")
-    else:
-        print(f"Found actual stats for {len(actuals)} players")
-        # Bets and stats mint `player_id` from different spellings of the same
-        # name, so matching on it alone finds nothing and grades the week as
-        # pushes. Re-key the stats onto the bets' ids via nflverse's gsis_id.
-        roster = read_dataframe(
-            "SELECT gsis_id, player_id FROM nfl_roster_players WHERE season = ?",
-            params=(season,),
-        )
-        if roster.empty:
-            print(
-                f"WARNING: no roster rows for {season}; cannot align stat ids to bet ids, "
-                "so bets will only match where the two already agree"
-            )
-        else:
-            actuals = align_actuals_to_bets(actuals, roster)
-        matched = actuals["player_id"].isin(set(predictions["player_id"])).sum()
-        print(f"Matched {matched} of {len(actuals)} stat rows to bets")
-        actuals = synthesize_anytime_td(actuals)
+    actuals, known_ids = _load_actuals(season, week)
+    matched = (
+        actuals["player_id"].isin(set(predictions["player_id"])).sum() if not actuals.empty else 0
+    )
+    print(f"Matched {matched} of {len(actuals)} stat rows to bets")
 
     # Screen out games that have not finished. `actuals` is empty for a game the
     # stats feed has not published yet, and an empty row set is what used to be
@@ -142,11 +168,7 @@ def grade_bets(season: int, week: int, include_unfinished: bool = False) -> List
     if include_unfinished:
         print("WARNING: --include-unfinished, grading bets on games that may not have finished")
     else:
-        games = read_dataframe(
-            "SELECT game_id, home_team, away_team, kickoff_utc FROM games "
-            "WHERE season = ? AND week = ?",
-            params=(season, week),
-        )
+        games = _load_games(season, week)
         report = classify_games(games, actuals)
         print(report.summary())
         if not report.final:
@@ -169,6 +191,7 @@ def grade_bets(season: int, week: int, include_unfinished: bool = False) -> List
 
     # Grade each bet
     outcomes = []
+    unmatched: List[str] = []
 
     for _, pred in predictions.iterrows():
         player_id = pred["player_id"]
@@ -192,8 +215,19 @@ def grade_bets(season: int, week: int, include_unfinished: bool = False) -> List
         # Find actual result
         player_actuals = actuals[actuals["player_id"] == player_id]
 
+        if player_actuals.empty and known_ids and player_id not in known_ids:
+            # Nothing ties this id to a player: no stat row, no snapshot, no
+            # roster entry. Usually a traded player whose bet predates the
+            # roster rewrite. A push would book 0 profit as if it settled, so
+            # leave it ungraded and say so; a re-run after the identity is
+            # repaired grades it.
+            unmatched.append(f"{player_id} {market} {pred['sportsbook']} {side}")
+            continue
+
         if player_actuals.empty:
-            # No actual data - treat as push
+            # Identified player with no stat row (inactive, DNP) - push. With
+            # no identity source at all the two cases cannot be told apart, so
+            # this also keeps the legacy push for that case.
             actual_result = None
             result = "push"
         else:
@@ -241,11 +275,23 @@ def grade_bets(season: int, week: int, include_unfinished: bool = False) -> List
             # Carried for CLV only — not persisted to bet_outcomes.
             "mu": pred.get("mu"),
             "sigma": pred.get("sigma"),
+            # The de-vigged pair the bet was priced on. The view stores no under
+            # price, so without these utils.clv finds no entry market probability
+            # and every bet falls back to the model curve.
+            "implied_prob": pred.get("implied_prob"),
+            "implied_prob_under": pred.get("implied_prob_under"),
         }
 
         outcomes.append(outcome)
 
     print(f"Graded {len(outcomes)} bets")
+    if unmatched:
+        print(
+            f"WARNING: {len(unmatched)} bet(s) left ungraded: their player id matches no "
+            f"stat row, context snapshot or roster entry for {season} Week {week}"
+        )
+        for item in unmatched:
+            print(f"  unmatched: {item}")
 
     # Print summary
     if outcomes:
@@ -582,6 +628,49 @@ def save_outcomes(outcomes: List[Dict]) -> None:
     print(f"  Avg CLV: {f'{clv_avg:.1f} bp' if clv_avg is not None else 'unavailable'}")
 
 
+def settle_user_bets(season: int, week: int) -> int:
+    """Grade the bets users placed this week and return how many settled.
+
+    Bets in unfinished games stay pending for the next run. Bets that already
+    settled are graded again, so a stat correction reaches them too.
+    """
+    bets = read_dataframe(
+        "SELECT id, player_id, market, side, line, price, stake_units, stake_dollars "
+        "FROM user_bets WHERE season = ? AND week = ?",
+        params=(season, week),
+    )
+    if bets.empty:
+        return 0
+
+    actuals, known_ids = _load_actuals(season, week)
+    games = _load_games(season, week)
+    final = games[games["game_id"].isin(classify_games(games, actuals).final)]
+    settled = grade_user_bets(
+        bets,
+        actuals,
+        final_teams={*final["home_team"], *final["away_team"]},
+        known_ids=known_ids,
+    )
+    graded_at = datetime.now(timezone.utc).isoformat()
+    executemany(
+        "UPDATE user_bets SET actual_result = ?, outcome = ?, profit_units = ?, "
+        "profit_dollars = ?, graded_at = ? WHERE id = ?",
+        [
+            (
+                bet["actual_result"],
+                bet["outcome"],
+                bet["profit_units"],
+                bet["profit_dollars"],
+                graded_at,
+                bet["id"],
+            )
+            for bet in settled
+        ],
+    )
+    print(f"Settled {len(settled)} of {len(bets)} user bet(s) for {season} Week {week}")
+    return len(settled)
+
+
 def main():
     """CLI entry point for recording bet outcomes."""
     parser = argparse.ArgumentParser(
@@ -611,6 +700,9 @@ def main():
             print(f"\nSuccessfully recorded outcomes for {args.season} Week {args.week}")
         else:
             print(f"\nNo outcomes to record for {args.season} Week {args.week}")
+
+        # Outside the branch above: a slip can hold bets the card no longer does.
+        settle_user_bets(args.season, args.week)
 
     except Exception as e:
         print(f"Error recording outcomes: {e}")

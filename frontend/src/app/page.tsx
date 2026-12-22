@@ -225,8 +225,13 @@ export default function BoardPage() {
             </p>
           </div>
         )
-      ) : (
-        <PicksSlate picks={picks} season={selectedWeek.season} week={selectedWeek.week} />
+      ) : error ? null : (
+        <PicksSlate
+          picks={picks}
+          season={selectedWeek.season}
+          week={selectedWeek.week}
+          onShowEveryone={likely ? () => setLikely(false) : undefined}
+        />
       )}
 
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600">

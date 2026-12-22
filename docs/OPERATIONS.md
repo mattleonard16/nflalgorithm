@@ -106,6 +106,9 @@ needs the private modules and real data.
    `weekly_performance.clv_avg`. `--include-unfinished` restores the old behavior and exists only
    for backfilling a historical week whose schedule rows are incomplete.
 
+   `make week-grade` also settles the bets users saved on their slips, with the same rules and the
+   same unfinished-game gate, and refreshes the season on the Backtest page.
+
    `make mae-gate` without `BASELINE` uses the absolute ceilings in
    `scripts/evaluate_nfl_projections.py` (QB 64, RB 26, WR 29, TE 26), each about 10% above that
    position's worst week in the 2025 walk-forward backtest.

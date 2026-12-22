@@ -44,6 +44,18 @@ make fullstack          # worker + API + frontend at http://localhost:3000
 `make ingest-nfl` pulls real NFL data. No `.env` edit is needed for local work: SQLite is the
 default and `ODDS_API_KEY` only matters for live odds.
 
+### Just looking?
+
+```bash
+make install
+make frontend-install
+make demo-up            # builds demo.db, then serves it at http://localhost:3000
+```
+
+The demo has a few graded weeks, an upcoming card, and NBA. Every player and number in it is
+made up. It lives in its own `demo.db`, so it never touches `nfl_data.db`. `make demo` rebuilds
+the data without starting anything.
+
 ### Weekly Workflow
 
 Use the next week that has not kicked off. `week-predict` refuses a week whose games are all
@@ -52,7 +64,7 @@ played, so it never overwrites the projections that were made before them.
 ```bash
 make week-predict SEASON=2026 WEEK=5       # project the coming week from games before it
 make week-materialize SEASON=2026 WEEK=5   # build the value card (needs ODDS_API_KEY for lines)
-make week-grade SEASON=2026 WEEK=5         # after the games: grade bets, record CLV
+make week-grade SEASON=2026 WEEK=5         # after the games: grade bets and slips, record CLV
 make mae-gate SEASON=2026 WEEK=5           # fail if a position regressed past its ceiling
 ```
 
