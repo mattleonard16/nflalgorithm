@@ -22,6 +22,7 @@ def _value_rows(rows: list[dict]) -> pd.DataFrame:
         "line": 60.5,
         "price": -110,
         "p_win": 0.58,
+        "edge_percentage": 0.10,
         "kelly_fraction": 0.02,
         "stake": 20.0,
         "side": "over",
@@ -56,11 +57,13 @@ def test_multi_book_qb_and_opposing_players_are_not_rejected(monkeypatch) -> Non
     recommendations = _reports(monkeypatch, frame)
 
     assert "REJECT" not in recommendations.values()
-    assert recommendations[("KC_qb", "passing_yards", "0")] == "APPROVE"
-    assert recommendations[("KC_qb", "passing_yards", "1")] == "APPROVE"
-    # Teammates on one card: reported as correlated, not vetoed.
-    assert recommendations[("BUF_wr", "receiving_yards", "2")] == "NEUTRAL"
-    assert recommendations[("BUF_rb", "rushing_yards", "3")] == "NEUTRAL"
+    # Two books on one bet are assessed once, at the best line.
+    assert recommendations == {
+        ("KC_qb", "passing_yards", "0"): "APPROVE",
+        # Teammates on one card: reported as correlated, not vetoed.
+        ("BUF_wr", "receiving_yards", "1"): "NEUTRAL",
+        ("BUF_rb", "rushing_yards", "2"): "NEUTRAL",
+    }
 
 
 def test_correlated_stack_past_the_team_cap_is_rejected(monkeypatch) -> None:
