@@ -6,6 +6,8 @@ the live schedule fetch is mocked.
 
 from __future__ import annotations
 
+from datetime import date
+
 import pytest
 
 from schema_migrations import MigrationManager
@@ -86,6 +88,14 @@ def _seed_game_logs() -> None:
     )
 
 
+def _seed_philadelphia_at_home() -> None:
+    execute(
+        """INSERT INTO nba_player_game_logs
+           (player_id, player_name, team_abbreviation, season, game_id, game_date, matchup, pts)
+           VALUES (1, 'Home Player', 'PHI', 2024, '002240002', '2025-01-12', 'PHI vs. BOS', 20)"""
+    )
+
+
 def _seed_projection(game_date: str = "2026-02-17") -> None:
     execute(
         """INSERT OR REPLACE INTO nba_projections
@@ -130,6 +140,12 @@ class TestNbaSchedule:
         assert "away_team" in game
 
 
+    def test_a_past_game_names_the_right_home_team(self, client, db):
+        _seed_game_logs()  # 2025-01-10 was "BOS vs. MIA": Boston hosted.
+        games = client.get("/api/nba/schedule", params={"game_date": "2025-01-10"}).json()["games"]
+        assert [(g["home_team"], g["away_team"]) for g in games] == [("BOS", "MIA")]
+
+
 class TestNbaProjections:
     def test_projections_returns_empty_list_no_data(self, client, db):
         resp = client.get("/api/nba/projections", params={"game_date": "2026-02-17"})
@@ -167,12 +183,20 @@ class TestNbaProjections:
 
     def test_projections_matchup_enriched_from_schedule(self, client, db, mock_schedule):
         _seed_game_logs()
-        _seed_projection()
-        resp = client.get("/api/nba/projections", params={"game_date": "2026-02-17"})
+        today = date.today().isoformat()
+        _seed_projection(today)
+        resp = client.get("/api/nba/projections", params={"game_date": today})
         proj = resp.json()["projections"][0]
         # BOS is the home team in the mock schedule for game 0022500001
-        assert proj["matchup"] is not None
-        assert "BOS" in proj["matchup"]
+        assert proj["matchup"] == "BOS vs. MIA"
+
+    def test_a_past_date_shows_that_nights_opponent_not_todays(self, client, db, mock_schedule):
+        _seed_game_logs()
+        _seed_philadelphia_at_home()
+        _seed_projection("2025-01-12")
+        data = client.get("/api/nba/projections", params={"game_date": "2025-01-12"}).json()
+        assert data["projections"][0]["matchup"] == "BOS @ PHI"
+        assert data["games_count"] == 1
 
 
 class TestNbaPlayers:

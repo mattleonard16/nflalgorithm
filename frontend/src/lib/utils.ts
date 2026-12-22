@@ -19,6 +19,16 @@ export function normaliseResult(r: string | null | undefined): string | null {
   return u
 }
 
+/** "receiving_yards" -> "Receiving Yards". NBA codes such as "pts" stay uppercase. */
+export function marketName(market: string | null | undefined): string {
+  if (!market) return "\u2014"
+  if (market.length <= 4) return market.toUpperCase()
+  return market
+    .split("_")
+    .map((word) => (word.toLowerCase() === "td" ? "TD" : word.charAt(0).toUpperCase() + word.slice(1)))
+    .join(" ")
+}
+
 /** Short side marker for a line: "U" for under, "O" for over/unknown legacy rows. */
 export function sideLabel(side: string | null | undefined): string {
   return side?.toLowerCase() === "under" ? "U" : "O"

@@ -124,12 +124,12 @@ def test_user_bets_with_partially_graded_rows_serialize(client):
 
 
 def test_records_helper_maps_nan_to_none():
-    from api.server import _records
+    from api.records import json_records
 
     frame = pd.DataFrame({"a": [1.0, float("nan")], "b": [1, 2], "c": ["x", None]})
 
-    assert _records(frame) == [{"a": 1.0, "b": 1, "c": "x"}, {"a": None, "b": 2, "c": None}]
-    assert _records(pd.DataFrame()) == []
+    assert json_records(frame) == [{"a": 1.0, "b": 1, "c": "x"}, {"a": None, "b": 2, "c": None}]
+    assert json_records(pd.DataFrame()) == []
 
 
 # ── Request validation ─────────────────────────────────────────────────

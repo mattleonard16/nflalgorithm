@@ -40,7 +40,7 @@ export const nflNavItems: NavItem[] = [
   { title: "System", href: "/system", icon: Activity },
 ];
 
-const nbaNavItems: NavItem[] = [
+export const nbaNavItems: NavItem[] = [
   { title: "Dashboard", href: "/nba", icon: LayoutDashboard },
   { title: "Performance", href: "/nba/performance", icon: TrendingUp },
   { title: "Players", href: "/nba/players", icon: Users },
@@ -131,7 +131,7 @@ export function Sidebar() {
                   activeSport === "nba" ? "text-blue-500/70" : "text-amber-500/70"
                 )}
               >
-                v2.1 Pro
+                Player props
               </span>
             </div>
           </div>

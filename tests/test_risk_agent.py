@@ -22,7 +22,7 @@ def _value_rows(rows: list[dict]) -> pd.DataFrame:
         "line": 60.5,
         "price": -110,
         "p_win": 0.58,
-        "edge_percentage": 0.08,
+        "edge_percentage": 0.10,
         "kelly_fraction": 0.02,
         "stake": 20.0,
         "side": "over",
@@ -49,12 +49,7 @@ def _reports(
 def test_multi_book_qb_and_opposing_players_are_not_rejected(monkeypatch) -> None:
     frame = _value_rows([
         {"player_id": "KC_qb", "market": "passing_yards", "sportsbook": "DraftKings"},
-        {
-            "player_id": "KC_qb",
-            "market": "passing_yards",
-            "sportsbook": "FanDuel",
-            "edge_percentage": 0.10,
-        },
+        {"player_id": "KC_qb", "market": "passing_yards", "sportsbook": "FanDuel"},
         {"player_id": "BUF_wr", "market": "receiving_yards", "team": "BUF", "side": "under"},
         {"player_id": "BUF_rb", "market": "rushing_yards", "team": "BUF"},
     ])
@@ -62,14 +57,13 @@ def test_multi_book_qb_and_opposing_players_are_not_rejected(monkeypatch) -> Non
     recommendations = _reports(monkeypatch, frame)
 
     assert "REJECT" not in recommendations.values()
-    # The same QB bet at two books is one bet, assessed at its best line --
-    # never a correlation with itself.
-    qb = [rec for (pid, _, _), rec in recommendations.items() if pid == "KC_qb"]
-    assert qb == ["APPROVE"]
-    by_player = {pid: rec for (pid, _, _), rec in recommendations.items()}
-    # Teammates on one card: reported as correlated, not vetoed.
-    assert by_player["BUF_wr"] == "NEUTRAL"
-    assert by_player["BUF_rb"] == "NEUTRAL"
+    # Two books on one bet are assessed once, at the best line.
+    assert recommendations == {
+        ("KC_qb", "passing_yards", "0"): "APPROVE",
+        # Teammates on one card: reported as correlated, not vetoed.
+        ("BUF_wr", "receiving_yards", "1"): "NEUTRAL",
+        ("BUF_rb", "rushing_yards", "2"): "NEUTRAL",
+    }
 
 
 def test_correlated_stack_past_the_team_cap_is_rejected(monkeypatch) -> None:

@@ -3,7 +3,7 @@
 import { useEffect, useState, useCallback, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { cn } from "@/lib/utils";
+import { cn, marketName } from "@/lib/utils";
 import { API_BASE_URL } from "@/lib/api";
 
 type Sport = "nfl" | "nba";
@@ -164,7 +164,7 @@ function BacktestContent() {
       : "text-red-400";
 
   return (
-    <div className="p-6 space-y-6">
+    <div className="space-y-6 sm:p-6">
       {/* Header */}
       <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
@@ -261,7 +261,7 @@ function BacktestContent() {
               <span className="text-xs mt-1 block">
                 Run{" "}
                 <code className="font-mono bg-slate-800 px-1 rounded">
-                  {sport === "nba" ? "make nba-backtest" : "make week-grade"}
+                  {sport === "nba" ? "make nba-grade" : "make week-grade"}
                 </code>{" "}
                 to populate backtest data.
               </span>
@@ -325,7 +325,7 @@ function BacktestContent() {
                               : "text-slate-300 bg-slate-800"
                           )}
                         >
-                          {pick.market}
+                          {marketName(pick.market)}
                         </span>
                       </td>
                       <td className="px-4 py-3 text-right font-mono text-slate-300">

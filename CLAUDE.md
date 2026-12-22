@@ -305,6 +305,17 @@ from tracked modules only.
   book's row, which scaled the 2026 week 1 best-line stakes down to 230.81 of a 1000 bankroll.
 - Season ROI and win rate come from `utils/grading.settled_roi_pct` and `settled_win_rate_pct`:
   profit over settled bets, pushes left out. Do not average weekly `roi_pct` values.
+- `make week-grade` does three things: grades the card, settles the bets users saved on their slips
+  (`settle_user_bets`, using `utils/user_bets.grade_user_bets`), and refreshes that season in
+  `line_accuracy_history`, which is the only source for the Backtest page.
+- `make demo` builds `demo.db` with fictional players; `make demo-up` serves it. The seeder writes
+  inputs only and then runs the real materialize, agent, and grading code, so a schema change
+  that breaks it fails `tests/test_seed_demo_data.py`. It refuses any database that already has rows.
+- CLV is positive when the bet beat the close. Rows graded before 2026-12-22 used an
+  inverted sign in `clv_weekly` and `weekly_performance.clv_avg`; re-run `make week-grade` for those
+  weeks before reading them.
+- The phone menu (`frontend/src/components/mobile-nav.tsx`) is built from the sidebar's lists. A page
+  added there shows up under More on its own.
 - The Wednesday `make week-auto` job retrains the models before it predicts
   (`make week-train-predict`, same window as the backtest). Saturday's refresh does not retrain.
 - The Wednesday `make week-auto` job runs from launchd in this checkout, on whatever branch is

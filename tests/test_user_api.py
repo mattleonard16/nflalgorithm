@@ -73,18 +73,21 @@ def _open_session(name: str, session_id: str) -> None:
     )
 
 
-def _graded_bet(name: str, outcome: str, profit_units: float) -> None:
+def _graded_bet(
+    name: str, outcome: str | None, profit_units: float | None, stake_units: float = 1.0
+) -> None:
     execute(
         """
         INSERT INTO user_bets (
             id, user_id, season, week, player_id, market, sportsbook, side,
             line, price, stake_units, outcome, profit_units, placed_at
         ) VALUES (?, ?, 2026, 3, 'BUF_receiver_a', 'receiving_yards', 'DraftKings',
-                  'over', 64.5, -110, 1.0, ?, ?, ?)
+                  'over', 64.5, -110, ?, ?, ?, ?)
         """,
         (
             f"bet-{name}-{outcome}",
             f"user-{name}",
+            stake_units,
             outcome,
             profit_units,
             datetime.now(timezone.utc).isoformat(),
@@ -107,6 +110,15 @@ def test_betting_stats_count_only_the_callers_bets(client):
     stats = client.get("/api/user/stats", headers=BOB).json()
 
     assert (stats["total_bets"], stats["wins"], stats["losses"]) == (1, 1, 0)
+
+
+def test_roi_is_profit_over_the_units_that_settled(client):
+    _graded_bet("alice", "win", 4.0, stake_units=4.0)
+    _graded_bet("alice", "loss", -1.0, stake_units=1.0)
+    _graded_bet("alice", "push", 0.0, stake_units=5.0)
+    _graded_bet("alice", None, None, stake_units=10.0)
+
+    assert client.get("/api/user/stats", headers=ALICE).json()["roi"] == pytest.approx(60.0)
 
 
 def test_a_recorded_bet_belongs_to_the_session_user_not_the_request_body(client):
