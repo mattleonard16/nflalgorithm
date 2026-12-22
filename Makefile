@@ -674,7 +674,7 @@ demo:
 	@echo "Next: make demo-up, then open http://localhost:3000"
 
 demo-up:
-	@test -f $(DEMO_DB) || { echo "No $(DEMO_DB) yet. Run: make demo" >&2; exit 2; }
+	@test -f $(DEMO_DB) || $(MAKE) demo
 	@test -d frontend/node_modules || $(MAKE) frontend-install
 	$(DEMO_ENV) $(PYTHON) -m scripts.run_local_services
 
