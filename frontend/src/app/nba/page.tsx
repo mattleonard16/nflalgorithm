@@ -154,9 +154,9 @@ export default function NbaDashboardPage() {
   }
 
   return (
-    <div className="p-6 space-y-6">
+    <div className="space-y-6 sm:p-6">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold text-slate-100">NBA Dashboard</h1>
           <p className="text-sm text-slate-500 mt-0.5">{today}</p>

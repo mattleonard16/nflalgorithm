@@ -134,7 +134,7 @@ export default function NbaAnalyticsPage() {
   const selectedMarketLabel = MARKETS.find((m) => m.value === market)?.label ?? market.toUpperCase();
 
   return (
-    <div className="p-6 space-y-6">
+    <div className="space-y-6 sm:p-6">
       <div className="flex items-start justify-between">
         <div>
           <h1 className="text-2xl font-bold text-slate-100">NBA Analytics</h1>
@@ -281,6 +281,7 @@ export default function NbaAnalyticsPage() {
               </CardTitle>
             </CardHeader>
             <CardContent className="p-0">
+              <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
                   <tr className="border-b border-slate-800/50">
@@ -318,6 +319,7 @@ export default function NbaAnalyticsPage() {
                   ))}
                 </tbody>
               </table>
+              </div>
             </CardContent>
           </Card>
 

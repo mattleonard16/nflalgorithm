@@ -176,14 +176,20 @@ function SortHeader({
   );
 }
 
+const emptyAction =
+  "mt-3 rounded-md border border-slate-700 px-3 py-1.5 text-xs font-medium text-amber-300 transition-colors hover:bg-slate-800/60";
+
 export function PicksSlate({
   picks,
   season,
   week,
+  onShowEveryone,
 }: {
   picks: ProjectionPick[];
   season?: number;
   week?: number;
+  /** Set while the slate is limited to likely starters. */
+  onShowEveryone?: () => void;
 }) {
   const [market, setMarket] = useState<string>("all");
   const [position, setPosition] = useState<string>("all");
@@ -240,6 +246,12 @@ export function PicksSlate({
     valued.length > 0
       ? valued.reduce((sum, pick) => sum + (pick.mu ?? 0), 0) / valued.length
       : null;
+
+  const clearFilters = () => {
+    setMarket("all");
+    setPosition("all");
+    setTeam("all");
+  };
 
   const handleSort = (key: SortKey) => {
     if (key === sortKey) {
@@ -441,7 +453,23 @@ export function PicksSlate({
             {visible.length === 0 ? (
               <tr>
                 <td colSpan={6} className="px-3 py-10 text-center text-[13px] text-slate-500">
-                  No picks for this cut.
+                  {picks.length > 0 ? (
+                    <>
+                      <p>No projections match these filters.</p>
+                      <button type="button" onClick={clearFilters} className={emptyAction}>
+                        Clear filters
+                      </button>
+                    </>
+                  ) : onShowEveryone ? (
+                    <>
+                      <p>Nobody is marked likely to play for this week yet.</p>
+                      <button type="button" onClick={onShowEveryone} className={emptyAction}>
+                        Show everyone on the roster
+                      </button>
+                    </>
+                  ) : (
+                    <p>No projections are stored for this week.</p>
+                  )}
                 </td>
               </tr>
             ) : (

@@ -15,7 +15,12 @@ import pytest
 
 from config import config
 from schema_migrations import MigrationManager
-from scripts.record_outcomes import compute_and_save_clv, grade_bets, save_outcomes
+from scripts.record_outcomes import (
+    compute_and_save_clv,
+    grade_bets,
+    save_outcomes,
+    settle_user_bets,
+)
 from utils.db import execute, fetchall, fetchone
 
 SEASON = 2025
@@ -64,16 +69,23 @@ def _bet(
     price: int = -110,
     side: str = "over",
     edge: float = 0.10,
+    implied_prob: float | None = None,
+    implied_prob_under: float | None = None,
 ) -> None:
     execute(
         """
         INSERT INTO materialized_value_view (
             season, week, player_id, event_id, market, sportsbook, line, price, side,
-            mu, sigma, p_win, edge_percentage, expected_roi, kelly_fraction, stake,
-            generated_at
-        ) VALUES (?, ?, ?, ?, ?, 'DraftKings', ?, ?, ?, 70.0, 20.0, 0.55, ?, 0.05, 0.02, 20.0, ?)
+            mu, sigma, p_win, implied_prob, implied_prob_under,
+            edge_percentage, expected_roi, kelly_fraction, stake, generated_at
+        ) VALUES (
+            ?, ?, ?, ?, ?, 'DraftKings', ?, ?, ?, 70.0, 20.0, 0.55, ?, ?, ?, 0.05, 0.02, 20.0, ?
+        )
         """,
-        (SEASON, WEEK, player_id, event_id, market, line, price, side, edge, NOW.isoformat()),
+        (
+            SEASON, WEEK, player_id, event_id, market, line, price, side,
+            implied_prob, implied_prob_under, edge, NOW.isoformat(),
+        ),
     )
 
 
@@ -197,6 +209,60 @@ def test_a_player_without_a_stat_row_in_a_finished_game_is_a_push(final_game):
     assert inactive["result"] == "push"
     assert inactive["profit_units"] == 0.0
     assert inactive["actual_result"] is None
+
+
+def _snapshot(gsis_id: str, player_id: str, team: str) -> None:
+    execute(
+        "INSERT INTO nfl_player_context_snapshots "
+        "(season, week, gsis_id, player_id, team, position, prior_source, captured_at) "
+        "VALUES (?, ?, ?, ?, ?, 'WR', 'test', ?)",
+        (SEASON, WEEK, gsis_id, player_id, team, NOW.isoformat()),
+    )
+
+
+def test_a_traded_player_is_graded_under_the_id_of_the_graded_week(db):
+    # Bet minted as NYJ_garrett_wilson; the roster upsert has since rewritten
+    # the season row to his new club. The week's snapshot still holds NYJ.
+    _game("2025_05_NYJ_BUF", PAST_KICKOFF)
+    _roster("00-0037000", "DAL_garrett_wilson", "DAL")
+    _snapshot("00-0037000", "NYJ_garrett_wilson", "NYJ")
+    _bet("NYJ_garrett_wilson", event_id="2025_05_NYJ_BUF", line=64.5)
+    _stat("NYJ_g_wilson", "NYJ", gsis_id="00-0037000", receiving_yards=90.0)
+
+    [outcome] = grade_bets(SEASON, WEEK)
+
+    assert outcome["result"] == "win"
+    assert outcome["actual_result"] == pytest.approx(90.0)
+
+
+def test_a_bet_no_identity_source_knows_is_left_ungraded_not_pushed(final_game, capsys):
+    # The roster only knows the post-trade id and there is no snapshot, so the
+    # bet's id ties to no player. It must not be booked as a settled push.
+    _roster("00-0037000", "DAL_garrett_wilson", "DAL")
+    _roster("00-0000002", "BUF_receiver_a", "BUF")
+    _bet("BUF_receiver_a")
+    _bet("NYJ_garrett_wilson")
+    _stat("BUF_r_a", "BUF", gsis_id="00-0000002", receiving_yards=71.0)
+    _stat("DAL_g_wilson", "DAL", gsis_id="00-0037000", receiving_yards=90.0)
+
+    outcomes = grade_bets(SEASON, WEEK)
+
+    assert [o["player_id"] for o in outcomes] == ["BUF_receiver_a"]
+    assert "1 bet(s) left ungraded" in capsys.readouterr().out
+
+
+def test_an_identified_player_without_a_stat_row_is_still_a_push(final_game):
+    _roster("00-0000002", "BUF_receiver_a", "BUF")
+    _roster("00-0000003", "BUF_inactive_receiver", "BUF")
+    _bet("BUF_receiver_a")
+    _bet("BUF_inactive_receiver")
+    _stat("BUF_r_a", "BUF", gsis_id="00-0000002", receiving_yards=71.0)
+
+    outcomes = {o["player_id"]: o for o in grade_bets(SEASON, WEEK)}
+
+    assert outcomes["BUF_receiver_a"]["result"] == "win"
+    assert outcomes["BUF_inactive_receiver"]["result"] == "push"
+    assert outcomes["BUF_inactive_receiver"]["profit_units"] == 0.0
 
 
 def test_an_under_bet_wins_when_the_stat_lands_below_the_line(final_game):
@@ -328,14 +394,6 @@ def test_the_weekly_clv_average_leaves_out_bets_without_a_close(final_game):
     assert average == pytest.approx(stored_bp)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "utils/clv.py compute_clv scores line movement with the sign inverted: an over "
-        "taken at 64.5 that closes at 67.5 holds the better number, but clv_points and "
-        "the model-curve clv_bp both come out negative"
-    ),
-)
 def test_an_over_taken_below_the_closing_line_beat_the_close(final_game):
     outcomes = _graded_receiver(line=64.5)
     _odds("BUF_receiver_a", 64.5, PAST_KICKOFF - timedelta(days=1))
@@ -350,6 +408,27 @@ def test_a_two_sided_close_records_clv_for_a_one_sided_entry(final_game):
     _odds("BUF_receiver_a", 64.5, PAST_KICKOFF - timedelta(hours=1), under_price=-110)
 
     assert compute_and_save_clv(SEASON, WEEK, outcomes) == 0.0
+
+
+def test_a_price_move_is_graded_off_the_stored_entry_market_probability(final_game):
+    """The view stores the de-vigged pair the bet was priced on and no under
+    price. grade_bets must carry that pair to CLV, or every bet falls back to
+    the model curve, which reads a pure price move at one line as 0."""
+    _bet("BUF_receiver_a", line=64.5, implied_prob=0.5, implied_prob_under=0.5)
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    [outcome] = grade_bets(SEASON, WEEK)
+    _odds("BUF_receiver_a", 64.5, PAST_KICKOFF - timedelta(days=1), under_price=-110)
+    _odds(
+        "BUF_receiver_a", 64.5, PAST_KICKOFF - timedelta(hours=1),
+        price=-140, under_price=120,
+    )
+
+    average = compute_and_save_clv(SEASON, WEEK, [outcome])
+
+    raw_over, raw_under = 140 / 240, 100 / 220
+    expected_bp = (raw_over / (raw_over + raw_under) - 0.5) * 10_000
+    assert average == pytest.approx(expected_bp, abs=1e-2)
+    assert average > 0
 
 
 # ---------------------------------------------------------------------------
@@ -460,3 +539,94 @@ def test_synthetic_lines_are_never_graded(card_database) -> None:
     outcomes = grade_bets(2026, 1)
 
     assert [o["sportsbook"] for o in outcomes] == ["DraftKings"]
+
+
+# ---------------------------------------------------------------------------
+# settle_user_bets
+# ---------------------------------------------------------------------------
+
+
+def _slip(
+    bet_id: str,
+    player_id: str,
+    *,
+    side: str = "over",
+    line: float = 64.5,
+    stake_units: float = 1.0,
+    stake_dollars: float | None = None,
+) -> None:
+    execute(
+        "INSERT OR IGNORE INTO users (id, email, password_hash, created_at, updated_at) "
+        "VALUES ('user-1', 'user@example.com', 'unused', ?, ?)",
+        (NOW.isoformat(), NOW.isoformat()),
+    )
+    execute(
+        """
+        INSERT INTO user_bets (
+            id, user_id, season, week, player_id, market, sportsbook, side,
+            line, price, stake_units, stake_dollars, placed_at
+        ) VALUES (?, 'user-1', ?, ?, ?, 'receiving_yards', 'DraftKings', ?, ?, -110, ?, ?, ?)
+        """,
+        (
+            bet_id, SEASON, WEEK, player_id, side, line, stake_units, stake_dollars,
+            NOW.isoformat(),
+        ),
+    )
+
+
+def _settled(bet_id: str) -> tuple:
+    return fetchone(
+        "SELECT outcome, actual_result, profit_units, profit_dollars, graded_at IS NOT NULL "
+        "FROM user_bets WHERE id = ?",
+        (bet_id,),
+    )
+
+
+def test_a_slip_bet_settles_at_the_stake_the_user_placed(final_game):
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    _slip("won", "BUF_receiver_a", stake_units=2.0, stake_dollars=50.0)
+    _slip("lost", "BUF_receiver_a", side="under", stake_units=3.0)
+
+    assert settle_user_bets(SEASON, WEEK) == 2
+
+    win = 100 / 110
+    assert _settled("won") == ("win", 71.0, pytest.approx(2 * win), pytest.approx(50 * win), 1)
+    assert _settled("lost") == ("loss", 71.0, -3.0, None, 1)
+
+
+def test_a_slip_bet_stays_pending_until_its_game_is_final(final_game):
+    _game(PENDING_GAME, FUTURE_KICKOFF)
+    _roster("00-0000009", "KC_receiver_b", "KC")
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    _slip("later", "KC_receiver_b")
+
+    assert settle_user_bets(SEASON, WEEK) == 0
+    assert _settled("later") == (None, None, None, None, 0)
+
+
+def test_a_slip_bet_on_a_player_who_sat_out_is_a_push(final_game):
+    _roster("00-0000009", "BUF_inactive", "BUF")
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    _slip("sat", "BUF_inactive")
+
+    settle_user_bets(SEASON, WEEK)
+
+    assert _settled("sat")[:3] == ("push", None, 0.0)
+
+
+def test_a_slip_bet_on_an_unknown_player_is_left_pending(final_game):
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    _slip("typo", "BUF_nobody")
+
+    assert settle_user_bets(SEASON, WEEK) == 0
+
+
+def test_settling_again_applies_a_stat_correction(final_game):
+    _stat("BUF_receiver_a", "BUF", receiving_yards=71.0)
+    _slip("bet", "BUF_receiver_a")
+    settle_user_bets(SEASON, WEEK)
+
+    execute("UPDATE player_stats_enhanced SET receiving_yards = 60")
+    settle_user_bets(SEASON, WEEK)
+
+    assert _settled("bet")[:3] == ("loss", 60.0, -1.0)

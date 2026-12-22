@@ -25,6 +25,7 @@ from api.records import json_records
 from utils.best_line import best_line_per_bet
 from utils.db import fetchall, fetchone, read_dataframe
 from utils.grading import settled_roi_pct, settled_win_rate_pct
+from utils.nba_schedule import load_schedule
 
 log = logging.getLogger(__name__)
 
@@ -301,43 +302,63 @@ def nba_meta() -> NbaMeta:
     return result
 
 
+def _games_on(game_date: str) -> list[NbaGame]:
+    """Games on a date: the live scoreboard for today, box scores for the past.
+
+    A date with no box scores yet (a future slate projected pregame) falls back
+    to the stored nba_schedule the projection pipeline built its slate from.
+    """
+    if game_date == date.today().isoformat():
+        return [NbaGame(**game) for game in _fetch_live_schedule()]
+
+    # A "BOS vs. LAL" box score row belongs to the home side, so home comes first.
+    rows = fetchall(
+        "SELECT DISTINCT game_id, game_date, "
+        "SUBSTR(matchup, 1, 3) as home_team, "
+        "SUBSTR(matchup, -3) as away_team "
+        "FROM nba_player_game_logs "
+        "WHERE game_date = ? AND matchup LIKE '%vs.%' "
+        "ORDER BY game_id",
+        (game_date,),
+    )
+    if not rows:
+        return [
+            NbaGame(
+                game_id=str(g["game_id"]),
+                game_date=str(g["game_date"]),
+                home_team=str(g["home_team"]),
+                away_team=str(g["away_team"]),
+                status=g.get("status") or "Scheduled",
+            )
+            for g in load_schedule(game_date)
+        ]
+    return [
+        NbaGame(
+            game_id=str(r[0]),
+            game_date=str(r[1]),
+            home_team=str(r[2]),
+            away_team=str(r[3]),
+            status="Final",
+        )
+        for r in rows
+    ]
+
+
 @router.get("/schedule", response_model=NbaScheduleResponse)
 def nba_schedule(
     game_date: str | None = Query(None, description="ISO date; defaults to today (live)"),
 ) -> NbaScheduleResponse:
     """Return NBA games for a date. Today uses live scoreboard; past dates query game logs."""
     today = date.today().isoformat()
-
-    if game_date is None or game_date == today:
-        games_raw = _fetch_live_schedule()
-        games = [NbaGame(**g) for g in games_raw]
-        return NbaScheduleResponse(games=games, game_date=today)
+    if game_date is None:
+        game_date = today
 
     try:
         datetime.strptime(game_date, "%Y-%m-%d")
     except ValueError:
         raise HTTPException(status_code=400, detail="game_date must be YYYY-MM-DD")
 
-    rows = fetchall(
-        "SELECT DISTINCT game_id, game_date, "
-        "SUBSTR(matchup, 1, 3) as away_team, "
-        "SUBSTR(matchup, -3) as home_team "
-        "FROM nba_player_game_logs "
-        "WHERE game_date = ? AND matchup LIKE '%vs.%' "
-        "ORDER BY game_id",
-        (game_date,),
-    )
-    games = [
-        NbaGame(
-            game_id=str(r[0]),
-            game_date=str(r[1]),
-            home_team=str(r[3]),
-            away_team=str(r[2]),
-            status="Final",
-        )
-        for r in rows
-    ]
-    return NbaScheduleResponse(games=games, game_date=game_date)
+    return NbaScheduleResponse(games=_games_on(game_date), game_date=game_date)
 
 
 @router.get("/projections", response_model=NbaProjectionsResponse)
@@ -395,12 +416,12 @@ def nba_projections(
         if not avgs.empty:
             df = df.merge(avgs, on="player_id", how="left")
 
-    # Add matchup from today's schedule
-    schedule = _fetch_live_schedule()
+    # Matchups come from the requested date, not today's slate.
+    schedule = _games_on(game_date)
     team_matchup: dict[str, str] = {}
-    for g in schedule:
-        team_matchup[g["home_team"]] = f"{g['home_team']} vs. {g['away_team']}"
-        team_matchup[g["away_team"]] = f"{g['away_team']} @ {g['home_team']}"
+    for game in schedule:
+        team_matchup[game.home_team] = f"{game.home_team} vs. {game.away_team}"
+        team_matchup[game.away_team] = f"{game.away_team} @ {game.home_team}"
 
     projections = []
     for row in json_records(df):

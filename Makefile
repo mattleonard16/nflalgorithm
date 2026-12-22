@@ -1,7 +1,7 @@
 # NFL Algorithm Professional Pipeline Makefile - UV Enhanced
 # Supports both UV and traditional venv for seamless transition
 
-.PHONY: help list-targets install install-uv install-venv runtime-preflight runtime-production-preflight doctor doctor-production doctor-freshness doctor-season doctor-preseason migrate test lint format validate mae-gate optimize dashboard api-preflight api-serve api api-prod-serve api-prod pipeline-worker pipeline-worker-once frontend-install frontend-dev frontend-build fullstack clean report validate-report backfill-accuracy run-agents ingest-nfl ingest-nba nba-train nba-predict nba-odds nba-value nba-risk nba-agents nba-full nba-train-pts nba-train-reb nba-train-ast nba-train-fg3m nba-grade nba-injuries nba-learn nba-report nba-tune nfl-train nfl-tune demo nba-importance nba-drift nba-calibrate nba-backtest nba-defense-backfill week week-update week-predict week-train-predict week-refresh week-materialize week-grade week-lines week-research week-auto week-auto-refresh install-week-refresh db-analyze nfl-backtest nfl-replay production-run health
+.PHONY: help list-targets install install-uv install-venv runtime-preflight runtime-production-preflight doctor doctor-production doctor-freshness doctor-season doctor-preseason migrate test lint format validate mae-gate optimize dashboard api-preflight api-serve api api-prod-serve api-prod pipeline-worker pipeline-worker-once frontend-install frontend-dev frontend-build fullstack clean report validate-report backfill-accuracy run-agents ingest-nfl ingest-nba nba-train nba-predict nba-odds nba-value nba-risk nba-agents nba-full nba-train-pts nba-train-reb nba-train-ast nba-train-fg3m nba-grade nba-injuries nba-learn nba-report nba-tune nfl-train nfl-tune demo demo-up nba-importance nba-drift nba-calibrate nba-backtest nba-defense-backfill week week-update week-predict week-train-predict week-refresh week-materialize week-grade week-lines week-research week-auto week-auto-refresh install-week-refresh db-analyze nfl-backtest nfl-replay production-run health
 
 # Load a Make-compatible local environment file without adding a dotenv dependency.
 ENV_FILE ?= .env
@@ -26,6 +26,8 @@ HISTORY_SEASONS ?=
 REFRESH_HISTORY ?= 0
 THROUGH_WEEK ?= 18
 MIGRATION_BACKUP_DIR ?= migration_backup
+
+comma := ,
 
 # Guard used by weekly targets — fails loud if SEASON or WEEK is empty.
 define require_season_week
@@ -77,6 +79,10 @@ help:
 	@echo "NFL Algorithm developer commands"
 	@echo "================================"
 	@echo "Environment: $(ENV_TYPE) | Database: $(DB_BACKEND)"
+	@echo ""
+	@echo "Just looking? (fictional data, no keys needed)"
+	@echo "  make demo                Build demo.db, a separate database"
+	@echo "  make demo-up             Open it in the dashboard (:3000)"
 	@echo ""
 	@echo "Setup and diagnostics:"
 	@echo "  make install             Install Python dependencies (UV preferred, venv fallback)"
@@ -134,7 +140,8 @@ install-uv:
 		export PATH="$$HOME/.cargo/bin:$$PATH"; \
 	fi
 	uv python pin 3.13
-	@start_time=$$(date +%s); \
+	@set -e; \
+	start_time=$$(date +%s); \
 	uv sync --frozen; \
 	end_time=$$(date +%s); \
 	duration=$$((end_time - start_time)); \
@@ -145,7 +152,8 @@ install-uv:
 # Traditional venv installation
 install-venv:
 	@echo "Installing dependencies with venv..."
-	@start_time=$$(date +%s); \
+	@set -e; \
+	start_time=$$(date +%s); \
 	python3.13 -m venv venv; \
 	venv/bin/pip install --upgrade pip; \
 	venv/bin/pip install -r requirements.txt; \
@@ -159,7 +167,7 @@ install-venv:
 fast-sync:
 	@if command -v uv >/dev/null 2>&1; then \
 		echo "Lightning-fast UV dependency sync..."; \
-		time uv sync --frozen; \
+		time uv sync --frozen || exit $$?; \
 		echo "Sync complete!"; \
 	else \
 		echo "UV not available. Run 'make install-uv' first."; \
@@ -171,18 +179,30 @@ test:
 	@echo "Running test suite with $(ENV_TYPE)..."
 	@start_time=$$(date +%s); \
 	$(PYTHON) -m pytest tests/ -v --cov=. --cov-report=html; \
+	rc=$$?; \
 	end_time=$$(date +%s); \
 	duration=$$((end_time - start_time)); \
-	echo "Tests complete in $${duration}s! Coverage report in htmlcov/"
+	if [ $$rc -eq 0 ]; then \
+		echo "Tests complete in $${duration}s! Coverage report in htmlcov/"; \
+	else \
+		echo "Tests FAILED (exit $$rc) after $${duration}s" >&2; \
+	fi; \
+	exit $$rc
 
 # Linting with environment detection
 lint:
 	@echo "Running mypy type checking with $(ENV_TYPE)..."
 	@start_time=$$(date +%s); \
 	$(PYTHON) -m mypy . --ignore-missing-imports; \
+	rc=$$?; \
 	end_time=$$(date +%s); \
 	duration=$$((end_time - start_time)); \
-	echo "Linting complete in $${duration}s!"
+	if [ $$rc -eq 0 ]; then \
+		echo "Linting complete in $${duration}s!"; \
+	else \
+		echo "Linting FAILED (exit $$rc) after $${duration}s" >&2; \
+	fi; \
+	exit $$rc
 
 # Code formatting with environment detection
 format:
@@ -199,9 +219,15 @@ validate:
 	$(DB_ENV) $(PYTHON) -m scripts.evaluate_nfl_projections evaluate \
 		--season $(SEASON) --weeks $(WEEKS) \
 		--output logs/metrics/nfl-projection-evaluation-$(SEASON).json; \
+	rc=$$?; \
 	end_time=$$(date +%s); \
 	duration=$$((end_time - start_time)); \
-	echo "Evaluation complete in $${duration}s."
+	if [ $$rc -eq 0 ]; then \
+		echo "Evaluation complete in $${duration}s."; \
+	else \
+		echo "Evaluation FAILED (exit $$rc) after $${duration}s" >&2; \
+	fi; \
+	exit $$rc
 
 # Per-position MAE gate. Exits non-zero when a position regresses past its
 # ceiling, so this is safe to chain into a release check. With BASELINE set to
@@ -219,7 +245,7 @@ mae-gate:
 # Hyperparameter optimization with environment detection
 optimize:
 	@echo "Running Optuna hyperparameter optimization with $(ENV_TYPE)..."
-	$(PYTHON) optuna_optimization.py
+	$(PYTHON) -m scripts.optuna_optimization
 	@echo "Optimization complete! Check optuna.db for results"
 
 
@@ -231,7 +257,8 @@ dashboard:
 # Upgrade the local SQLite schema before the API starts. Production MySQL
 # migrations remain an explicit deployment concern.
 api-preflight:
-	@if [ "$(DB_BACKEND)" = "sqlite" ]; then \
+	@set -e; \
+	if [ "$(DB_BACKEND)" = "sqlite" ]; then \
 		if [ -f "$(SQLITE_DB_PATH)" ]; then \
 			mkdir -p "$(MIGRATION_BACKUP_DIR)"; \
 			backup_path="$(MIGRATION_BACKUP_DIR)/$$(basename "$(SQLITE_DB_PATH)").$$(date -u +%Y%m%dT%H%M%SZ).$$$$.bak"; \
@@ -315,18 +342,24 @@ report:
 	$(call require_season_week)
 	@echo "Running weekly report pipeline (season=$(SEASON) week=$(WEEK)) with $(ENV_TYPE)..."
 	@start_time=$$(date +%s); \
-	$(PYTHON) -m scripts.run_prop_update --season $(SEASON) --week $(WEEK); \
+	$(PYTHON) -m scripts.run_prop_update --season $(SEASON) --week $(WEEK) && \
 	$(PYTHON) -m scripts.enhanced_visualizer --season $(SEASON) --week $(WEEK); \
+	rc=$$?; \
 	end_time=$$(date +%s); \
 	duration=$$((end_time - start_time)); \
-	echo "Reports generated in $${duration}s! Available in reports/"
+	if [ $$rc -eq 0 ]; then \
+		echo "Reports generated in $${duration}s! Available in reports/"; \
+	else \
+		echo "Report pipeline FAILED (exit $$rc) after $${duration}s" >&2; \
+	fi; \
+	exit $$rc
 	@echo "Enhanced outputs: reports/enhanced_dashboard.html, reports/value_bets_enhanced.csv, reports/quick_picks.md"
 
 # Enhanced report only
 enhanced-report:
 	$(call require_season_week)
 	@echo "Building enhanced report (season=$(SEASON) week=$(WEEK)) with $(ENV_TYPE)..."
-	$(PYTHON) -m scripts.enhanced_visualizer --season $(SEASON) --week $(WEEK); \
+	$(PYTHON) -m scripts.enhanced_visualizer --season $(SEASON) --week $(WEEK) && \
 	if command -v open >/dev/null 2>&1; then open reports/enhanced_dashboard.html || true; fi
 
 # Weekly flow for specific week/season
@@ -370,6 +403,7 @@ week-grade:
 	$(call require_season_week)
 	@echo "📊 Grading bets for season $(SEASON), week $(WEEK)..."
 	$(DB_ENV) $(PYTHON) -m scripts.record_outcomes --season $(SEASON) --week $(WEEK)
+	@$(MAKE) backfill-accuracy ACCURACY_SEASONS=$(SEASON)
 
 # SQLite has no automatic statistics; without ANALYZE the query planner
 # guesses and picks measurably worse plans (benchmarked 62ms -> 20ms on the
@@ -405,9 +439,12 @@ install-week-refresh:
 	launchctl unload $(HOME)/Library/LaunchAgents/com.nflalgorithm.week-refresh.plist 2>/dev/null || true
 	launchctl load $(HOME)/Library/LaunchAgents/com.nflalgorithm.week-refresh.plist
 
+# Fills the Backtest page. week-grade runs it for the graded season; run it
+# alone to rebuild older ones: make backfill-accuracy ACCURACY_SEASONS=2024,2025
+ACCURACY_SEASONS ?= $(if $(SEASON),$(SEASON),2024$(comma)2025)
 backfill-accuracy:
-	@echo "Running historical line accuracy backfill..."
-	$(DB_ENV) $(PYTHON) -m scripts.backfill_line_accuracy --seasons 2024,2025 --persist
+	@echo "Running line accuracy backfill for $(ACCURACY_SEASONS)..."
+	$(DB_ENV) $(PYTHON) -m scripts.backfill_line_accuracy --seasons $(ACCURACY_SEASONS) --persist
 
 # Walk-forward backtest: retrains the weekly model per historical week.
 # Artifacts go to a temp dir and weekly_projections is never written, so
@@ -551,12 +588,12 @@ nba-grade:
 # Run NBA learning loop for a game date
 nba-learn:
 	@echo "Running NBA learning loop for $(GAME_DATE)..."
-	$(DB_ENV) $(PYTHON) nba_learning_loop.py learn --date $(GAME_DATE)
+	$(DB_ENV) $(PYTHON) -m scripts.nba_learning_loop learn --date $(GAME_DATE)
 
 # Generate NBA learning report for a date range
 nba-report:
 	@echo "Generating NBA learning report..."
-	$(DB_ENV) $(PYTHON) nba_learning_loop.py report --start-date $(NBA_DATE) --end-date $(GAME_DATE)
+	$(DB_ENV) $(PYTHON) -m scripts.nba_learning_loop report --start-date $(NBA_DATE) --end-date $(GAME_DATE)
 
 # Grade NBA bets and compute line accuracy for a given date
 nba-accuracy:
@@ -637,12 +674,19 @@ nba-backtest:
 	$(DB_ENV) $(PYTHON) scripts/run_nba_backtest.py --start-date $(NBA_DATE) --end-date $(GAME_DATE)
 
 # Demo mode: install, migrate schema, seed synthetic data
+# Fictional players in a database of their own. nfl_data.db is never touched.
+DEMO_DB := demo.db
+DEMO_ENV := DB_BACKEND=sqlite SQLITE_DB_PATH=$(DEMO_DB) DEMO_MODE=true
 demo:
-	@echo "Setting up demo environment..."
-	$(MAKE) install
-	$(DB_ENV) $(PYTHON) -c "from schema_migrations import MigrationManager; MigrationManager('nfl_data.db').run()"
-	$(DB_ENV) $(PYTHON) scripts/seed_demo_data.py
-	@echo "Demo data loaded! Run: make fullstack"
+	@$(MAKE) install
+	@rm -f $(DEMO_DB) $(DEMO_DB)-wal $(DEMO_DB)-shm
+	@$(DEMO_ENV) $(PYTHON) -m scripts.seed_demo_data
+	@echo "Next: make demo-up, then open http://localhost:3000"
+
+demo-up:
+	@test -f $(DEMO_DB) || $(MAKE) demo
+	@test -d frontend/node_modules || $(MAKE) frontend-install
+	$(DEMO_ENV) $(PYTHON) -m scripts.run_local_services
 
 # Validation report
 validate-report:
@@ -713,7 +757,8 @@ add-dep:
 		echo "Usage: make add-dep PKG=package_name"; \
 		exit 1; \
 	fi
-	@if command -v uv >/dev/null 2>&1 && [ -f "pyproject.toml" ]; then \
+	@set -e; \
+	if command -v uv >/dev/null 2>&1 && [ -f "pyproject.toml" ]; then \
 		echo "Adding $(PKG) with UV..."; \
 		uv add $(PKG); \
 		echo "Added $(PKG) to pyproject.toml and uv.lock"; \
